@@ -8,6 +8,11 @@ V6）。真正的启动由用户在前端点「启动」或显式调用 service 
 ``zero_agent.extensions.*``、``zero_agent.utils.*``、``zero_agent.core.policy.*``。
 桌面端、runner、配置系统都通过 :mod:`registry` / :mod:`spec` 读取声明，
 而不是反过来被本包依赖。
+
+注册两类贡献点：
+
+* ``ui_panel``：每个渠道一个设置面板，字段与按钮全部来自 ``registry``；
+* ``runtime.services``：``channels`` 与 ``ui:<id>``，供前端路由按约定调用。
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ def setup(ctx: Any) -> None:
     """
 
     from zero_agent.extensions.builtin.channels.panels import channel_panels
+    from zero_agent.extensions.builtin.channels.service import register_services
 
     # 配置面板：前端只做通用渲染，字段与操作都来自这里。
     for panel in channel_panels():
@@ -37,3 +43,6 @@ def setup(ctx: Any) -> None:
             mount=panel.mount,
             order=panel.order,
         )
+
+    # 面板的读写与启停通过 services 分派；此处只挂对象，不触发任何进程。
+    register_services(ctx.runtime)
