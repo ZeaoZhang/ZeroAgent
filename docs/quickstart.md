@@ -112,7 +112,7 @@ pip install -e ".[browser]"
 # 同一个扩展实例会同时连接 ZeroAgent(18765/18766) 和 dsh-browser-control(18865)，
 # 不要再启用 dsh 自带的 extension，避免两个扩展抢同一个 tab 的 chrome.debugger。
 # 无人值守流程：web_intercept(rules=[...]) 自动放行未匹配请求；
-# web_captcha(selector=...) 先本地 OCR，失败时自动用视觉后端；
+# 验证码：web_screenshot 截元素 → 支持视觉的模型直接收到截图；text-only 模型用 vision 读取。
 # 识别后 web_input(action="type", selector=输入框, text=验证码, submit=True)。
 
 # PDF / Word / Excel / PPT 读取

@@ -272,7 +272,6 @@ class TestOptionalWriteTargets:
             ("web_screenshot", {}),
             ("web_execute_js", {"script": "return 1"}),
             ("web_cdp", {"method": "Page.printToPDF"}),
-            ("web_captcha", {"selector": "#captcha"}),
         ],
     )
     def test_browser_tools_allow_default_target(
@@ -319,12 +318,6 @@ class TestOptionalWriteTargets:
         )
 
         assert cdp_verdict.needs_approval
-
-        captcha_verdict = runtime.evaluate_tool_call(
-            "web_captcha", {"selector": "#captcha", "save_to_file": str(protected)},
-        )
-
-        assert captcha_verdict.needs_approval
 
 
 class TestCaseInsensitiveProtectedPaths:

@@ -8,7 +8,7 @@ Core tools (auto-registered by with_builtins()):
     find                  — Glob and content search in workspace
     read_doc              — Extract text from PDF/Office/CSV/HTML
     fetch                 — HTTP request with SSRF/size guards
-    web_search            — DuckDuckGo/Brave web search
+    web_search            — keyless web search (AnySearch/Exa), optional Brave API key
     update_working_checkpoint — Short-term working memory (key_info + related_sop)
     ask_user              — Interrupt task to ask user a question
     start_long_term_update    — Trigger long-term memory distillation
@@ -23,7 +23,7 @@ Virtual/internal tools (handled by engine/Handler, NOT in schema):
 Optional browser tools (loaded by the built-in browser_tools extension when
 extensions.browser is auto/on):
     web_scan, web_execute_js, web_screenshot, web_tabs, web_cdp, web_input,
-    web_network, web_intercept, web_captcha, web_wait, upload, download
+    web_network, web_intercept, web_wait, upload, download
 
 Other capabilities:
     vision   — A configured multimodal backend exposed as a conditional builtin tool.

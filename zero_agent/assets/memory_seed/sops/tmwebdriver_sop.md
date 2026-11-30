@@ -128,12 +128,12 @@ web_execute_js script='{"cmd": "batch", "commands": [...]}'
 - ⭐**一键释放与登录**：bringToFront → mousePressed点任一字段(无需Released，一个释放全页) → 等500ms → 补input/change事件 → 点登录
 
 ## 验证码/无人值守登录
-- ⭐首选 `web_captcha(selector="验证码选择器", tab_id="TAB_ID")`：截取元素图片 → 本地 OCR → 文本为空时自动调用视觉后端；返回 `text` / `normalized_text` / `path` / `confidence`。
-- 识别成功后直接 `web_input(action="type", selector="输入框选择器", text=normalized_text, submit=True)`，不需要人工确认。
-- OCR 误读时用 `web_captcha(engine="vision")`；视觉后端不可用时返回 `path`，再调用 `vision(image_path=path, prompt="读取验证码，只输出字符")`。
+- ⭐首选 `web_screenshot(save_to_file="screenshots/captcha.png")` 截页 → `vision(image_path=..., prompt="读取图中验证码，只输出字符")`；只要元素裁剪时，先 `web_execute_js` 拿 `getBoundingClientRect()` 再自行裁剪。
+- 识别成功后直接 `web_input(action="type", selector="输入框选择器", text=验证码, submit=True)`，不需要人工确认。
+- 需要本地 OCR（离线/省 token）时用 `from zero_agent.utils.ocr_utils import ocr_image`（需 `.[memory]` 依赖），再把结果交给 `vision` 复核。
 - 滑块/行为验证码无法靠 OCR 解决；可先用 `web_input(action="drag", selector=滑块, to_selector=终点)` 模拟原生拖拽，失败不要假装成功，改用人工或专用方案。
 - 普通整页视觉验证仍用 `web_screenshot` + `vision`；截图不要求标签页前台，后台标签可传 `switch_tab_id`。
-- 验证码 canvas/img 也可用 JS `canvas.toDataURL()` 兜底，但优先 `web_captcha`，避免把大段 base64 塞回模型上下文。
+- 验证码 canvas/img 也可用 JS `canvas.toDataURL()` 兜底截取，避免把大段 base64 塞回模型上下文。
 
 ## 无人值守改包
 - `web_intercept(action="apply", tab_id="TAB_ID", rules=[...])` 安装每 tab Fetch 规则；规则按顺序匹配，首个命中生效。

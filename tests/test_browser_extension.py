@@ -19,7 +19,6 @@ BROWSER_TOOLS = {
     "web_input",
     "web_network",
     "web_intercept",
-    "web_captcha",
     "web_wait",
     "upload",
     "download",

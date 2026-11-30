@@ -12,7 +12,6 @@ import base64
 import binascii
 import json
 import os
-import re
 import time
 from importlib import resources
 from typing import Any, Dict, Generator, Optional
@@ -1274,129 +1273,6 @@ def web_intercept(
         return {"status": "error", "msg": format_error(e)}
 
 
-def _element_clip(
-    driver: Any, tab_id: Any, selector: str, padding: int = 4,
-) -> Dict[str, Any]:
-    selector_json = json.dumps(selector)
-    pad = max(0, min(int(padding or 0), 40))
-    script = f"""return (() => {{
-      const el = document.querySelector({selector_json});
-      if (!el) return {{ok: false, error: 'selector not found'}};
-      el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}});
-      const r = el.getBoundingClientRect();
-      if (!r || (r.width === 0 && r.height === 0)) return {{ok: false, error: 'element has no visible box'}};
-      const x = Math.max(0, r.left + window.scrollX - {pad});
-      const y = Math.max(0, r.top + window.scrollY - {pad});
-      return {{ok: true,
-               x, y,
-               width: r.width + {pad} * 2,
-               height: r.height + {pad} * 2,
-               tag: el.tagName,
-               src: el.currentSrc || el.src || ''}};
-    }})()"""
-    data = _js_eval(driver, tab_id, script, timeout=5)
-    if not isinstance(data, dict) or not data.get("ok"):
-        message = data.get("error") if isinstance(data, dict) else "cannot resolve selector"
-        raise ValueError(str(message or "cannot resolve selector"))
-    return data
-
-
-def web_captcha(
-    selector: str,
-    tab_id: Optional[str] = None,
-    save_to_file: Optional[str] = None,
-    engine: str = "auto",
-    enhance: bool = False,
-    padding: int = 4,
-) -> dict:
-    """Capture one element (captcha image) and optionally OCR it.
-
-    Returns `text`/`normalized_text` when local OCR succeeds. If OCR is empty
-    or unavailable, the saved image path is still returned so the agent can
-    call `vision(image_path=..., prompt='读取验证码，只输出字符')` unattended.
-    """
-    try:
-        driver, error = _driver_or_error()
-        if error:
-            return error
-        resolved = _resolve_tab_id(driver, tab_id)
-        selector = str(selector or "").strip()
-        if not selector:
-            return {"status": "error", "msg": "selector is required"}
-
-        clip = _element_clip(driver, resolved, selector, padding=padding)
-        target = save_to_file or os.path.join(
-            os.getcwd(), "screenshots",
-            f"captcha-{resolved}-{int(time.time() * 1000)}.png",
-        )
-        result = driver.cdp(
-            "Page.captureScreenshot",
-            {
-                "format": "png",
-                "captureBeyondViewport": True,
-                "clip": {
-                    "x": clip["x"], "y": clip["y"],
-                    "width": clip["width"], "height": clip["height"], "scale": 1,
-                },
-            },
-            tab_id=resolved,
-        )
-        encoded = result.get("data") if isinstance(result, dict) else result
-        image_bytes = _decode_base64_payload(encoded)
-        try:
-            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-            with open(target, "wb") as output:
-                output.write(image_bytes)
-        except OSError as exc:
-            return {"status": "error", "msg": f"cannot save captcha image: {exc}"}
-
-        payload: dict[str, Any] = {
-            "status": "success",
-            "tab_id": str(resolved),
-            "selector": selector,
-            "path": os.path.abspath(target),
-            "bytes": len(image_bytes),
-            "element": clip,
-        }
-        engine = str(engine or "auto").strip().lower()
-        if engine not in {"auto", "ocr", "vision", "none"}:
-            return {"status": "error", "msg": f"unknown engine: {engine}"}
-        if engine in {"auto", "ocr"}:
-            try:
-                from zero_agent.utils.ocr_utils import ocr_image
-                ocr = ocr_image(target, enhance=bool(enhance))
-                text = str(ocr.get("text") or "")
-                details = ocr.get("details") or []
-                confidences = [
-                    float(detail.get("conf") or 0) for detail in details
-                    if detail.get("conf") is not None
-                ]
-                payload["ocr"] = ocr
-                payload["text"] = text
-                payload["normalized_text"] = re.sub(r"\s+", "", text)
-                payload["confidence"] = (
-                    sum(confidences) / len(confidences) if confidences else 0.0
-                )
-                if not text.strip():
-                    payload["suggestion"] = (
-                        "本地 OCR 为空；调用 vision(image_path=..., "
-                        "prompt='读取验证码，只输出字符')"
-                    )
-            except Exception as exc:
-                payload["ocr_error"] = format_error(exc)
-                payload["suggestion"] = (
-                    "本地 OCR 不可用；调用 vision(image_path=..., "
-                    "prompt='读取验证码，只输出字符')"
-                )
-        elif engine == "vision":
-            payload["suggestion"] = (
-                "调用 vision(image_path=..., prompt='读取验证码，只输出字符')"
-            )
-        return payload
-    except Exception as e:
-        return {"status": "error", "msg": format_error(e)}
-
-
 def web_wait(
     selector: Optional[str] = None,
     url_contains: Optional[str] = None,
@@ -1581,8 +1457,9 @@ def register_web_tools(registry: ToolRegistry, config: AgentConfig) -> None:
     registry.register(ToolDefinition(
         name="web_screenshot",
         description=_t(
-            "使用浏览器 CDP 截取当前或指定标签页，并保存为图片文件；适合截图后交给 vision 分析。默认覆盖 workspace/screenshots/browser.png。",
-            "Capture the current or selected tab through browser CDP and save an image file for vision analysis. "
+            "使用浏览器 CDP 截取当前或指定标签页并保存为图片文件；支持视觉的模型会在下一轮直接收到截图，否则返回路径供 vision 工具读取。默认覆盖 workspace/screenshots/browser.png。",
+            "Capture the current or selected tab through browser CDP and save an image file. "
+            "Vision-capable models receive the screenshot natively on the next turn; otherwise the path is returned for the vision tool. "
             "Defaults to workspace/screenshots/browser.png and overwrites it.",
             lang,
         ),
@@ -2071,73 +1948,6 @@ def register_web_tools(registry: ToolRegistry, config: AgentConfig) -> None:
     ))
 
     registry.register(ToolDefinition(
-        name="web_captcha",
-        description=_t(
-            "截取验证码/图片元素并识别，返回 text/normalized_text/path。"
-            "engine=auto 先本地 OCR，文本为空时自动调用当前视觉后端；engine=ocr 只本地；"
-            "engine=vision 直接用视觉后端；engine=none 只截图。"
-            "识别后用 web_input(action='type', selector=输入框, text=验证码, submit=True) 无人值守提交。",
-            "Capture a captcha/image element and read it, returning text/normalized_text/path. "
-            "engine=auto tries local OCR first, then the active vision backend when OCR is empty. "
-            "engine=ocr local only; engine=vision vision only; engine=none capture only. "
-            "Then use web_input(action='type', selector=..., text=..., submit=True) unattended.",
-            lang,
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "selector": {
-                    "type": "string",
-                    "description": _t("验证码元素的 CSS 选择器", "CSS selector for the captcha element", lang),
-                },
-                "tab_id": {
-                    "type": "string",
-                    "description": _t("目标标签页 ID", "Target tab ID", lang),
-                },
-                "save_to_file": {
-                    "type": "string",
-                    "description": _t("图片路径（相对路径基于 workspace）；默认 screenshots/captcha-*.png", "Image path (relative paths use workspace); defaults to screenshots/captcha-*.png", lang),
-                },
-                "engine": {
-                    "type": "string",
-                    "enum": ["auto", "ocr", "vision", "none"],
-                    "default": "auto",
-                    "description": _t(
-                        "auto=本地 OCR 失败后自动用视觉后端；ocr=只本地；vision=只用视觉；none=只截图",
-                        "auto=local OCR then vision fallback; ocr=local only; vision=vision only; none=capture only",
-                        lang,
-                    ),
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": _t(
-                        "视觉识别提示词，默认要求只输出验证码字符",
-                        "Vision prompt; defaults to captcha characters only",
-                        lang,
-                    ),
-                },
-                "enhance": {
-                    "type": "boolean",
-                    "description": _t("OCR 前增强对比度", "Enhance contrast before OCR", lang),
-                },
-                "padding": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 40,
-                    "description": _t("截图外扩像素，默认 4", "Capture padding in pixels; default 4", lang),
-                },
-            },
-            "required": ["selector"],
-        },
-        handler=_make_web_captcha_handler(config),
-        evidence_kind="web",
-        category="browser",
-        effects=("read", "write"),
-        write_path_keys=("save_to_file",),
-        optional_write_paths=True,
-    ))
-
-    registry.register(ToolDefinition(
         name="web_wait",
         description=_t(
             "等待页面条件成立：元素出现（selector）和/或 URL 包含子串（url_contains）。"
@@ -2321,7 +2131,16 @@ def _make_web_screenshot_handler(config: AgentConfig):
             capture_beyond_viewport=bool(args.get("capture_beyond_viewport", True)),
         )
         yield f"浏览器截图结果:\n{json.dumps(result, ensure_ascii=False)}\n"
-        return StepOutcome(result, action=StepAction.CONTINUE)
+        attachment = (
+            (str(result["path"]),)
+            if result.get("status") == "success" and result.get("path")
+            else ()
+        )
+        return StepOutcome(
+            result,
+            action=StepAction.CONTINUE,
+            attachments=attachment,
+        )
     return _handler
 
 
@@ -2482,55 +2301,6 @@ def _make_web_intercept_handler(config: AgentConfig):
             tab_id=args.get("tab_id"),
         )
         yield f"拦截规则结果:\n{json.dumps(result, ensure_ascii=False)}\n"
-        return StepOutcome(result, action=StepAction.CONTINUE)
-    return _handler
-
-
-def _make_web_captcha_handler(config: AgentConfig):
-    """Create the captcha capture/OCR tool adapter."""
-    def _handler(
-        args: Dict[str, Any],
-        _response: Any,
-        _handler_obj: Any,
-    ) -> Generator[str, None, dict | StepOutcome]:
-        tab_id = args.get("tab_id") or "current"
-        relative = args.get("save_to_file") or (
-            f"screenshots/captcha-{tab_id}-{int(time.time() * 1000)}.png"
-        )
-        save_path = os.path.join(config.workspace_dir, str(relative))
-        engine = str(args.get("engine") or "auto").strip().lower()
-        result = web_captcha(
-            selector=str(args.get("selector") or ""),
-            tab_id=args.get("tab_id"),
-            save_to_file=save_path,
-            engine=engine,
-            enhance=bool(args.get("enhance", False)),
-            padding=args.get("padding", 4),
-        )
-        if result.get("status") == "success" and engine in {"auto", "vision"}:
-            text = str(result.get("text") or "").strip()
-            confidence = float(result.get("confidence") or 0.0)
-            if engine == "vision" or not text or confidence < 0.5:
-                try:
-                    from zero_agent.tools.builtin.vision import analyze_image
-                    prompt = str(
-                        args.get("prompt")
-                        or "读取图片中的验证码，只输出字符，不要解释。"
-                    )
-                    vision = analyze_image(
-                        config, _handler_obj, str(result.get("path") or ""), prompt,
-                    )
-                    result["vision"] = vision
-                    if vision.get("status") == "success":
-                        content = str(vision.get("content") or "").strip()
-                        result["text"] = content
-                        result["normalized_text"] = re.sub(r"\s+", "", content)
-                        result["ocr_engine"] = "vision"
-                    else:
-                        result["vision_error"] = vision.get("msg")
-                except Exception as exc:
-                    result["vision_error"] = format_error(exc)
-        yield f"验证码识别结果:\n{json.dumps(result, ensure_ascii=False)}\n"
         return StepOutcome(result, action=StepAction.CONTINUE)
     return _handler
 

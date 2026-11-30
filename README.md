@@ -51,7 +51,7 @@ pip install -e ".[browser]"
 
 # PDF / Word / Excel / PPT 读取
 pip install -e ".[docs]"
-# web_search 默认 DuckDuckGo HTML；可选设置 BRAVE_SEARCH_API_KEY 使用 Brave Search API。
+# web_search 默认走免 key 通道（AnySearch，失败回退 Exa MCP）；可选设置 BRAVE_SEARCH_API_KEY 使用 Brave Search API。
 
 # OCR 与图像记忆
 pip install -e ".[memory]"
@@ -80,7 +80,7 @@ pip install -e ".[all-extras]"
 - `start_long_term_update`
 - `ask_user`
 
-浏览器工具（`web_scan` / `web_execute_js` / `web_screenshot` / `web_tabs` / `web_cdp` / `web_input` / `web_network` / `web_intercept` / `web_captcha` / `web_wait` / `upload` / `download`）由可选能力扩展 `zero_agent/extensions/builtin/browser_tools.py` 加载，不再默认注册。`extensions.browser: auto`（默认）只在 `[browser]` runtime 可导入时注册；`true` 强制启用，`false` 关闭。
+浏览器工具（`web_scan` / `web_execute_js` / `web_screenshot` / `web_tabs` / `web_cdp` / `web_input` / `web_network` / `web_intercept` / `web_wait` / `upload` / `download`）由可选能力扩展 `zero_agent/extensions/builtin/browser_tools.py` 加载，不再默认注册。`extensions.browser: auto`（默认）只在 `[browser]` runtime 可导入时注册；`true` 强制启用，`false` 关闭。
 
 `search_web`、`vision`、`memory_plot`、`send_im` 是 ZeroAgent 的可选/实验性扩展模块，不会默认注册进 `with_builtins()`。用户上传的图片会以路径引用写入历史，并在 `vision: true` 的当前 backend 请求时展开为原生图片块；工具生成的截图/验证码也会在下一轮自动作为原生图片发送。`vision` 工具只在当前模型不支持视觉时才出现在工具列表里，用于读取图片路径。
 

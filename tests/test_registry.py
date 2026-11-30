@@ -190,7 +190,7 @@ class TestToolRegistry:
         assert not (names & {
             "web_scan", "web_execute_js", "web_screenshot", "web_tabs",
             "web_cdp", "web_input", "web_network", "web_intercept",
-            "web_captcha", "web_wait", "upload", "download",
+            "web_wait", "upload", "download",
         })
         assert "memory_plot" not in names
         assert "send_im" not in names
