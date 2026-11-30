@@ -372,7 +372,7 @@ class AgentRunner:
         if not sessions_dir:
             return
         try:
-            from zero_agent.bots.shared.continue_cmd import set_sessions_dir
+            from zero_agent.extensions.builtin.channels.shared.continue_cmd import set_sessions_dir
             set_sessions_dir(os.path.abspath(sessions_dir))
         except Exception:
             pass

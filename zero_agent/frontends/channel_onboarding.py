@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
-from zero_agent.bots.wechat_app import TOKEN_FILE, WxBotClient
+from zero_agent.extensions.builtin.channels.providers.wechat_app import TOKEN_FILE, WxBotClient
 
 try:
     import qrcode as _qrcode

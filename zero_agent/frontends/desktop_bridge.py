@@ -56,8 +56,8 @@ from zero_agent.core.config import AgentConfig, default_config_path, load_defaul
 from zero_agent.core.types import TaskMode
 from zero_agent.core.localization import PROMPT_CAPABILITY_FILE_DELIVERY
 from zero_agent.frontends.plan_command import create_plan_workspace
-from zero_agent.bots import channel_control
-from zero_agent.bots.channel_config import (
+from zero_agent.extensions.builtin.channels import control as channel_control
+from zero_agent.extensions.builtin.channels.config import (
     ChannelConfigError,
     channel_config_snapshot,
     update_channel_config,
@@ -1722,7 +1722,9 @@ class AgentManager:
 
     def list_resume_sessions(self, limit: int = 10) -> list[dict]:
         self.ensure_project_import_path()
-        continue_cmd = importlib.import_module("zero_agent.bots.shared.continue_cmd")
+        continue_cmd = importlib.import_module(
+            "zero_agent.extensions.builtin.channels.shared.continue_cmd"
+        )
         continue_cmd.set_sessions_dir(self.sessions_dir)
         owned = self._owned_desktop_logs()
         sessions = [
@@ -1749,7 +1751,9 @@ class AgentManager:
             if sess.status == "running":
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
         self.ensure_project_import_path()
-        continue_cmd = importlib.import_module("zero_agent.bots.shared.continue_cmd")
+        continue_cmd = importlib.import_module(
+            "zero_agent.extensions.builtin.channels.shared.continue_cmd"
+        )
         continue_cmd.set_sessions_dir(self.sessions_dir)
         sessions = [
             row for row in continue_cmd.list_sessions(exclude_pid=os.getpid())

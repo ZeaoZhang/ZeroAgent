@@ -41,17 +41,17 @@ _START_LOCKS_GUARD = threading.Lock()
 def channel_script(spec: ChannelSpec) -> Path:
     """返回渠道子进程入口脚本的绝对路径.
 
-    S3 阶段 provider 仍在 ``zero_agent/bots/``；S4 把它们搬进
-    ``channels/providers/<id>/`` 后只改这一个函数，调用方不必知道布局。
+    provider 入口脚本统一放在 ``channels/providers/``，布局变化只影响这一个
+    函数，调用方不必知道具体层级。
     """
 
-    return (_PACKAGE_ROOT / "bots" / spec.module).resolve()
+    return (_PACKAGE_ROOT / "extensions" / "builtin" / "channels" / "providers" / spec.module).resolve()
 
 
 def channel_module_name(spec: ChannelSpec) -> str:
     """返回以 ``-m`` 方式执行时对应的模块名."""
 
-    return f"zero_agent.bots.{Path(spec.module).stem}"
+    return f"zero_agent.extensions.builtin.channels.providers.{Path(spec.module).stem}"
 
 
 def channel_service_name(spec: ChannelSpec) -> str:

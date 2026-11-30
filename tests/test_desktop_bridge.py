@@ -1443,7 +1443,7 @@ def test_resume_session_listing_defaults_to_ten(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(manager, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(manager, "sessions_dir", str(configured_sessions_dir))
     monkeypatch.setattr(manager, "ensure_project_import_path", lambda: None)
-    monkeypatch.setitem(__import__("sys").modules, "zero_agent.bots.shared.continue_cmd", DummyContinue)
+    monkeypatch.setitem(__import__("sys").modules, "zero_agent.extensions.builtin.channels.shared.continue_cmd", DummyContinue)
 
     sessions = manager.list_resume_sessions()
 
@@ -1476,7 +1476,7 @@ def test_resume_history_creates_runner_for_live_session(monkeypatch, tmp_path) -
     sess = manager.create_session()
     monkeypatch.setattr(manager, "make_agent", lambda _sess: "runner")
     monkeypatch.setattr(manager, "ensure_project_import_path", lambda: None)
-    monkeypatch.setitem(__import__("sys").modules, "zero_agent.bots.shared.continue_cmd", DummyContinue)
+    monkeypatch.setitem(__import__("sys").modules, "zero_agent.extensions.builtin.channels.shared.continue_cmd", DummyContinue)
 
     result = manager.resume_history(sess.id, 1)
 
@@ -1516,7 +1516,7 @@ def test_resume_history_replaces_existing_sqlite_messages(monkeypatch, tmp_path)
     runner = DummyRunner()
     sess.agent = runner
     monkeypatch.setattr(manager, "ensure_project_import_path", lambda: None)
-    monkeypatch.setitem(__import__("sys").modules, "zero_agent.bots.shared.continue_cmd", DummyContinue)
+    monkeypatch.setitem(__import__("sys").modules, "zero_agent.extensions.builtin.channels.shared.continue_cmd", DummyContinue)
 
     result = manager.resume_history(sess.id, 1)
 
@@ -1560,7 +1560,7 @@ def test_resume_history_removes_old_sqlite_messages_when_source_has_no_user(
     manager.add_message(sess, "user", "old history")
     sess.agent = DummyRunner()
     monkeypatch.setattr(manager, "ensure_project_import_path", lambda: None)
-    monkeypatch.setitem(__import__("sys").modules, "zero_agent.bots.shared.continue_cmd", DummyContinue)
+    monkeypatch.setitem(__import__("sys").modules, "zero_agent.extensions.builtin.channels.shared.continue_cmd", DummyContinue)
 
     manager.resume_history(sess.id, 1)
 

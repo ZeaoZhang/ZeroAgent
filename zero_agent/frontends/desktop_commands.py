@@ -11,10 +11,11 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from zero_agent.bots import channel_control
-from zero_agent.bots.channel_config import ChannelConfigError
+from zero_agent.extensions.builtin.channels import control as channel_control
+from zero_agent.extensions.builtin.channels.config import ChannelConfigError
 
 _ROOT = Path(__file__).resolve().parents[1]
+_CHANNELS_DIR = _ROOT / "extensions" / "builtin" / "channels" / "providers"
 _SETTINGS_PATH = _ROOT / "temp" / "desktop_settings.json"
 _RUNNING_CACHE: tuple[float, dict[str, int]] | None = None
 _RUNNING_TTL = 2.0
@@ -234,8 +235,8 @@ def _channel_processes() -> dict[str, list[int]]:
         return {}
     scripts = {
         f"bots/{definition.module}": (
-            (_ROOT / "bots" / definition.module).resolve(),
-            f"zero_agent.bots.{Path(definition.module).stem}",
+            (_CHANNELS_DIR / definition.module).resolve(),
+            f"zero_agent.extensions.builtin.channels.providers.{Path(definition.module).stem}",
         )
         for definition in channel_control.channel_definitions()
     }
@@ -336,7 +337,7 @@ def _start_channel(definition: channel_control.ChannelDefinition) -> tuple[bool,
     missing = channel_control.missing_configuration(definition)
     if missing:
         return False, f"{definition.label} 未配置: {', '.join(missing)}"
-    script = _ROOT / "bots" / definition.module
+    script = _CHANNELS_DIR / definition.module
     if not script.is_file():
         return False, f"{service_name} 不存在"
     try:
@@ -369,8 +370,8 @@ def stop_channel(channel_id: str) -> tuple[bool, str]:
     except KeyError as exc:
         return False, str(exc)
     service_name = _channel_service_name(definition)
-    script = (_ROOT / "bots" / definition.module).resolve()
-    module_name = f"zero_agent.bots.{Path(definition.module).stem}"
+    script = (_CHANNELS_DIR / definition.module).resolve()
+    module_name = f"zero_agent.extensions.builtin.channels.providers.{Path(definition.module).stem}"
     try:
         import psutil  # type: ignore
     except Exception:

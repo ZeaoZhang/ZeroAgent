@@ -12,7 +12,7 @@ import pytest
 
 def _telegram(pytest_importorskip=True):
     pytest.importorskip("telegram")
-    return importlib.import_module("zero_agent.bots.telegram_app")
+    return importlib.import_module("zero_agent.extensions.builtin.channels.providers.telegram_app")
 
 
 def _message(text: str = "hello"):

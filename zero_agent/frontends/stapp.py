@@ -11,8 +11,8 @@ from zero_agent.core.agent import ZeroAgent
 from zero_agent.core.config import load_default_config
 from zero_agent.core.types import TerminalEvent, TerminalStatus
 from zero_agent.runners.agent_runner import _consume_agent_run
-from zero_agent.bots.common import resolve_output_files, strip_files
-from zero_agent.bots.common import runner_workspace_dir
+from zero_agent.extensions.builtin.channels.common import resolve_output_files, strip_files
+from zero_agent.extensions.builtin.channels.common import runner_workspace_dir
 from zero_agent.core.localization import PROMPT_CAPABILITY_FILE_DELIVERY
 
 

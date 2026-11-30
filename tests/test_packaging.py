@@ -333,13 +333,13 @@ def test_channel_modules_import_when_bot_extras_are_installed() -> None:
         pytest.skip(f"bot extras not installed: {', '.join(missing)}")
 
     modules = [
-        "zero_agent.bots.wechat_app",
-        "zero_agent.bots.wecom_app",
-        "zero_agent.bots.dingtalk_app",
-        "zero_agent.bots.qq_app",
-        "zero_agent.bots.feishu_app",
-        "zero_agent.bots.telegram_app",
-        "zero_agent.bots.discord_app",
+        "zero_agent.extensions.builtin.channels.providers.wechat_app",
+        "zero_agent.extensions.builtin.channels.providers.wecom_app",
+        "zero_agent.extensions.builtin.channels.providers.dingtalk_app",
+        "zero_agent.extensions.builtin.channels.providers.qq_app",
+        "zero_agent.extensions.builtin.channels.providers.feishu_app",
+        "zero_agent.extensions.builtin.channels.providers.telegram_app",
+        "zero_agent.extensions.builtin.channels.providers.discord_app",
     ]
 
     for module_name in modules:
@@ -354,7 +354,7 @@ def test_browser_runtime_modules_are_packaged() -> None:
 def test_shared_bot_helpers_are_declared_as_a_package() -> None:
     packages = _pyproject()["tool"]["setuptools"]["packages"]
 
-    assert "zero_agent.bots.shared" in packages
+    assert "zero_agent.extensions.builtin.channels.shared" in packages
 
 
 def test_vendor_and_asset_files_ship_with_the_wheel() -> None:
@@ -457,7 +457,7 @@ def test_wheel_contains_runtime_modules_and_vendor_assets(tmp_path) -> None:
         names = set(archive.namelist())
 
     for expected in (
-        "zero_agent/bots/shared/continue_cmd.py",
+        "zero_agent/extensions/builtin/channels/shared/continue_cmd.py",
         "zero_agent/frontends/desktop/static/vendor/katex/katex.min.js",
         "zero_agent/assets/user_profile.md",
     ):

@@ -14,7 +14,7 @@ import pytest
 
 def _channel_module(name: str, dependency: str):
     pytest.importorskip(dependency)
-    return importlib.import_module(f"zero_agent.bots.{name}")
+    return importlib.import_module(f"zero_agent.extensions.builtin.channels.providers.{name}")
 
 
 @pytest.mark.asyncio

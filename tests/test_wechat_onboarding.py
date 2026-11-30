@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from zero_agent.bots.wechat_app import WxBotClient
+from zero_agent.extensions.builtin.channels.providers.wechat_app import WxBotClient
 from zero_agent.frontends import channel_onboarding
 from zero_agent.frontends.channel_onboarding import WechatQrManager
 
@@ -23,7 +23,7 @@ requires_qrcode = pytest.mark.skipif(
 
 
 def test_wechat_client_posts_updates_with_auth_headers(monkeypatch, tmp_path):
-    import zero_agent.bots.wechat_app as wechat_app
+    import zero_agent.extensions.builtin.channels.providers.wechat_app as wechat_app
 
     captured = {}
 

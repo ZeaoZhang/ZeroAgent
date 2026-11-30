@@ -8,7 +8,7 @@ import stat
 import pytest
 import yaml
 
-from zero_agent.bots.channel_config import (
+from zero_agent.extensions.builtin.channels.config import (
     ChannelConfigError,
     channel_config_snapshot,
     load_keys,
@@ -135,10 +135,10 @@ def test_wechat_allow_list_is_configurable_and_required(monkeypatch, tmp_path):
     monkeypatch.setenv("ZA_CONFIG_PATH", str(config))
     monkeypatch.delenv("WECHAT_ALLOWED_USERS", raising=False)
     monkeypatch.setattr(
-        "zero_agent.bots.channel_control.Path.home", lambda: tmp_path, raising=False
+        "zero_agent.extensions.builtin.channels.control.Path.home", lambda: tmp_path, raising=False
     )
     monkeypatch.setattr(
-        "zero_agent.bots.channel_config.Path.home", lambda: tmp_path, raising=False
+        "zero_agent.extensions.builtin.channels.config.Path.home", lambda: tmp_path, raising=False
     )
 
     snapshot = channel_config_snapshot("wechat")

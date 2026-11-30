@@ -127,7 +127,7 @@ def isolate_project_runtime_dirs(tmp_path, monkeypatch):
     """
     import dataclasses
 
-    from zero_agent.bots.shared import continue_cmd
+    from zero_agent.extensions.builtin.channels.shared import continue_cmd
     from zero_agent.frontends import desktop_bridge
     from zero_agent.frontends.commands import workspace_cmd
 

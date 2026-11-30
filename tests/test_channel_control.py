@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from zero_agent.bots import channel_control
+from zero_agent.extensions.builtin.channels import control as channel_control
 
 
 def test_channel_definitions_are_stable():
@@ -208,13 +208,15 @@ def test_channel_process_scan_uses_exact_script_and_keeps_duplicates(monkeypatch
         def cmdline(self):
             return self._cmdline
 
-    script = str((desktop_commands._ROOT / "bots" / "telegram_app.py").resolve())
+    script = str(
+        (desktop_commands._CHANNELS_DIR / "telegram_app.py").resolve()
+    )
     processes = [
         FakeProcess(101, [sys.executable, script]),
         FakeProcess(102, [sys.executable, script]),
         FakeProcess(103, [sys.executable, f"{script}.backup"]),
         FakeProcess(104, [sys.executable, "/tmp/unrelated.py", script]),
-        FakeProcess(105, [sys.executable, "-m", "zero_agent.bots.telegram_app"]),
+        FakeProcess(105, [sys.executable, "-m", "zero_agent.extensions.builtin.channels.providers.telegram_app"]),
     ]
     fake_psutil = type(
         "FakePsutil",
@@ -253,7 +255,9 @@ def test_stop_channel_terminates_all_verified_processes(monkeypatch):
         def kill(self):
             self.terminated = True
 
-    script = str((desktop_commands._ROOT / "bots" / "telegram_app.py").resolve())
+    script = str(
+        (desktop_commands._CHANNELS_DIR / "telegram_app.py").resolve()
+    )
     processes = {
         pid: FakeProcess(pid, [sys.executable, script])
         for pid in (201, 202)
@@ -292,7 +296,7 @@ async def test_wecom_welcome_is_ignored_when_unlinked(monkeypatch):
     sdk.generate_req_id = lambda _prefix: "request-id"
     monkeypatch.setitem(sys.modules, "wecom_aibot_sdk", sdk)
 
-    module = importlib.import_module("zero_agent.bots.wecom_app")
+    module = importlib.import_module("zero_agent.extensions.builtin.channels.providers.wecom_app")
     monkeypatch.setattr(module, "WELCOME", "welcome")
     monkeypatch.setattr(module, "channel_is_linked", lambda _source: False)
 
@@ -312,7 +316,7 @@ async def test_wecom_welcome_is_ignored_when_unlinked(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mixin_ignores_commands_when_unlinked(monkeypatch):
-    from zero_agent.bots import common
+    from zero_agent.extensions.builtin.channels import common
 
     class FakeBot(common.AgentBotMixin):
         source = "telegram"

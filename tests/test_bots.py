@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from zero_agent.bots.common import (
+from zero_agent.extensions.builtin.channels.common import (
     AgentBotMixin,
     clean_reply,
     extract_files,
@@ -30,7 +30,7 @@ from zero_agent.bots.common import (
     terminal_notice,
     resolve_output_files,
 )
-from zero_agent.bots.shared.continue_cmd import (
+from zero_agent.extensions.builtin.channels.shared.continue_cmd import (
     _pairs,
     _first_user,
     _last_summary,
@@ -42,11 +42,11 @@ from zero_agent.bots.shared.continue_cmd import (
     reset_conversation,
     handle_frontend_command,
 )
-from zero_agent.bots.shared.btw_cmd import _strip_cmd, _help_text
-from zero_agent.bots.shared.btw_cmd import handle_frontend_command as btw_handle_frontend_command
-from zero_agent.bots.shared.review_cmd import handle as review_handle
-from zero_agent.bots.shared.session_names import set_name, name_for, has_name, gc
-from zero_agent.bots.shared.export_cmd import (
+from zero_agent.extensions.builtin.channels.shared.btw_cmd import _strip_cmd, _help_text
+from zero_agent.extensions.builtin.channels.shared.btw_cmd import handle_frontend_command as btw_handle_frontend_command
+from zero_agent.extensions.builtin.channels.shared.review_cmd import handle as review_handle
+from zero_agent.extensions.builtin.channels.shared.session_names import set_name, name_for, has_name, gc
+from zero_agent.extensions.builtin.channels.shared.export_cmd import (
     wrap_for_clipboard,
     export_to_temp,
     last_assistant_text,
@@ -275,7 +275,7 @@ class TestCommonHelpers:
         assert public_access({"123"}) is False
 
     def test_group_chats_allowed_reads_env(self, monkeypatch):
-        from zero_agent.bots.common import group_chats_allowed
+        from zero_agent.extensions.builtin.channels.common import group_chats_allowed
 
         monkeypatch.delenv("ZA_ALLOW_GROUP_CHATS", raising=False)
         assert group_chats_allowed() is False
@@ -357,7 +357,7 @@ class TestCommonHelpers:
 class TestContinueCmd:
     def test_default_sessions_dir_points_to_repo_workspace(self):
         from importlib import reload
-        import zero_agent.bots.shared.continue_cmd as continue_cmd
+        import zero_agent.extensions.builtin.channels.shared.continue_cmd as continue_cmd
 
         continue_cmd = reload(continue_cmd)
         root = Path(__file__).resolve().parents[1]
@@ -442,7 +442,7 @@ class TestContinueCmd:
 
     def test_list_sessions_empty_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("zero_agent.bots.shared.continue_cmd._sessions_glob",
+            with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd._sessions_glob",
                        os.path.join(tmp, "model_responses_*.txt")):
                 assert list_sessions() == []
     def test_list_sessions_counts_only_pairs_with_real_user_prompts(self):
@@ -459,7 +459,7 @@ class TestContinueCmd:
                 "[{'type': 'text', 'text': 'answer'}]\n",
                 encoding="utf-8",
             )
-            with patch("zero_agent.bots.shared.continue_cmd._sessions_glob", str(path)):
+            with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd._sessions_glob", str(path)):
                 sessions = list_sessions()
 
         assert len(sessions) == 1
@@ -480,7 +480,7 @@ class TestContinueCmd:
 
     def test_handle_frontend_continue_list(self):
         mock_runner = MagicMock()
-        with patch("zero_agent.bots.shared.continue_cmd.list_sessions", return_value=[]):
+        with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd.list_sessions", return_value=[]):
             result = handle_frontend_command(mock_runner, "/continue")
             assert "没有可恢复" in result
 
@@ -547,7 +547,7 @@ class TestBtwCmd:
             assert runner is main_runner
             return side_runner
 
-        with patch("zero_agent.bots.shared.btw_cmd._make_side_runner", side_effect=factory):
+        with patch("zero_agent.extensions.builtin.channels.shared.btw_cmd._make_side_runner", side_effect=factory):
             result = btw_handle_frontend_command(main_runner, "/btw status?")
 
         assert "side answer" in result
@@ -581,14 +581,14 @@ class TestReviewCmd:
 class TestSessionNames:
     def test_set_and_get_name(self):
         with tempfile.TemporaryDirectory() as tmp:
-            import zero_agent.bots.shared.session_names as sn
+            import zero_agent.extensions.builtin.channels.shared.session_names as sn
             with patch.object(sn, "_get_log_dir", return_value=tmp):
                 sn.set_name("/fake/path/model_responses_123.txt", "my session")
                 assert sn.name_for("/fake/path/model_responses_123.txt") == "my session"
 
     def test_has_name(self):
         with tempfile.TemporaryDirectory() as tmp:
-            import zero_agent.bots.shared.session_names as sn
+            import zero_agent.extensions.builtin.channels.shared.session_names as sn
             with patch.object(sn, "_get_log_dir", return_value=tmp):
                 sn.set_name("/fake/path/a.txt", "test")
                 assert sn.has_name("test") is True
@@ -596,7 +596,7 @@ class TestSessionNames:
 
     def test_gc(self):
         with tempfile.TemporaryDirectory() as tmp:
-            import zero_agent.bots.shared.session_names as sn
+            import zero_agent.extensions.builtin.channels.shared.session_names as sn
             with patch.object(sn, "_get_log_dir", return_value=tmp):
                 sn.set_name("/fake/path/gone.txt", "gone")
                 # _resolve_basename returns None for nonexistent files → gc removes it
@@ -604,7 +604,7 @@ class TestSessionNames:
                 assert removed >= 0
 
     def test_desktop_session_basename_resolves_only_existing_owned_file(self):
-        import zero_agent.bots.shared.session_names as sn
+        import zero_agent.extensions.builtin.channels.shared.session_names as sn
         with tempfile.TemporaryDirectory() as tmp:
             basename = "model_responses_session_sess-123456789abc.txt"
             with patch.object(sn, "_get_log_dir", return_value=tmp):
@@ -629,7 +629,7 @@ class TestExportCmd:
 
     def test_export_to_temp(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("zero_agent.bots.shared.export_cmd._TEMP_DIR", tmp):
+            with patch("zero_agent.extensions.builtin.channels.shared.export_cmd._TEMP_DIR", tmp):
                 path = export_to_temp("# hello", "test_export")
                 assert os.path.isfile(path)
                 with open(path) as f:
@@ -637,7 +637,7 @@ class TestExportCmd:
 
     def test_export_to_temp_adds_md(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("zero_agent.bots.shared.export_cmd._TEMP_DIR", tmp):
+            with patch("zero_agent.extensions.builtin.channels.shared.export_cmd._TEMP_DIR", tmp):
                 path = export_to_temp("data", "noext")
                 assert path.endswith(".md")
 

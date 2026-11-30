@@ -23,7 +23,7 @@ _PKG_DIR = Path(__file__).resolve().parents[2]  # zero_agent/ package dir
 _ROOT = _PKG_DIR.parent  # repo root (for sche_tasks/)
 _REFLECT_DIR = _PKG_DIR / "reflect"
 _SCHE_TASKS_DIR = _ROOT / "sche_tasks"
-_BOTS_DIR = _PKG_DIR / "bots"
+_BOTS_DIR = _PKG_DIR / "extensions" / "builtin" / "channels" / "providers"
 
 # ---------------------------------------------------------------------------
 # Running-service state (psutil-based cmdline scan)
@@ -140,10 +140,11 @@ def list_services() -> list[dict[str, Any]]:
     # Bot frontends (*_app.py)
     if _BOTS_DIR.is_dir():
         for p in sorted(_BOTS_DIR.glob("*_app.py")):
+            # 服务键沿用 "bots/<name>"，但实际入口在 channels/providers/ 下。
             rel = f"bots/{p.name}"
             out.append({
                 "name": rel,
-                "cmd": [sys.executable, str(_PKG_DIR / rel)],
+                "cmd": [sys.executable, str(p.resolve())],
                 "doc": _sniff_doc(p),
                 "kind": "bot",
             })
