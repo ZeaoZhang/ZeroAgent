@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 
 class ExtensionVeto(Exception):
@@ -175,3 +175,87 @@ class ToolCallVerdict:
     def needs_approval(self) -> bool:
         """是否需要人类批准."""
         return self.action == "approve"
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """插件贡献的一条 slash 命令.
+
+    Attributes:
+        name: 命令名（不含前导 ``/``）.
+        handler: ``(args: str, agent: ZeroAgent) -> str`` 的可调用对象.
+        description: ``/help`` 中的一行说明.
+        arg_hint: 参数提示，例如 ``"<backend_name>"``.
+        aliases: 备用命令名；不能与内置命令冲突.
+        scope: ``frontend`` 供 CLI/TUI/桌面端使用；``channel`` 供 IM 通道使用.
+    """
+
+    name: str
+    handler: Callable[..., Any]
+    description: str = ""
+    arg_hint: str = ""
+    aliases: tuple[str, ...] = ()
+    scope: str = "frontend"
+
+
+@dataclass(frozen=True)
+class UiField:
+    """插件声明的一个前端配置字段（与渠道配置字段同构）.
+
+    Attributes:
+        key: 配置键.
+        label: 展示名.
+        type: ``text`` | ``password`` | ``list`` | ``switch`` | ``select``.
+        required: 是否必填.
+        hint: 帮助文本.
+        choices: ``type=select`` 时的可选项.
+        secret: 是否按密码字段渲染（不回显原值）.
+    """
+
+    key: str
+    label: str
+    type: str = "text"
+    required: bool = False
+    hint: str = ""
+    choices: tuple[str, ...] = ()
+    secret: bool = False
+
+
+@dataclass(frozen=True)
+class UiAction:
+    """插件声明的一个前端操作按钮.
+
+    Attributes:
+        id: 操作标识，交给扩展自己的 handler 分派.
+        label: 按钮文字.
+        confirm: 非空时点击前二次确认的文案.
+    """
+
+    id: str
+    label: str
+    confirm: str = ""
+
+
+@dataclass(frozen=True)
+class UiPanel:
+    """插件声明的一个前端设置面板.
+
+    前端只做一次通用渲染：字段与操作全部来自面板声明，新增插件不需要改前端。
+
+    Attributes:
+        id: 面板标识，也是读写 handler 的服务键（``ui:<id>``）.
+        label: 面板标题.
+        description: 面板说明.
+        fields: 可编辑字段.
+        actions: 可触发的操作.
+        mount: 挂载位置，例如 ``settings`` 或 ``channels``.
+        order: 同 mount 内的排序权重，越小越靠前.
+    """
+
+    id: str
+    label: str
+    description: str = ""
+    fields: tuple[UiField, ...] = ()
+    actions: tuple[UiAction, ...] = ()
+    mount: str = "settings"
+    order: int = 100

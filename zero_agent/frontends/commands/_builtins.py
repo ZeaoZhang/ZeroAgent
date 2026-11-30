@@ -19,18 +19,31 @@ if TYPE_CHECKING:
 
 
 def handle_help(args: str, agent: "ZeroAgent") -> str:
-    """Display all registered commands with descriptions."""
-    # Avoid circular import — lazily pull COMMANDS from the registry.
-    from zero_agent.frontends.commands.slash_commands import COMMANDS
+    """Display all registered commands with descriptions.
+
+    Extension-contributed commands are included: the help text is rendered
+    from the same live index the dispatcher uses, so ``/help`` can never
+    drift from what is actually runnable.
+    """
+    # Avoid circular import — lazily pull the live index from the dispatcher.
+    from zero_agent.frontends.commands.slash_commands import _build_index
+
+    seen: set[int] = set()
+    commands = []
+    for cmd in sorted(_build_index(agent).values(), key=lambda c: c.name):
+        if id(cmd) in seen:
+            continue
+        seen.add(id(cmd))
+        commands.append(cmd)
 
     lines = ["Commands:"]
     max_name = 0
-    for cmd in COMMANDS:
+    for cmd in commands:
         width = len(cmd.name) + (1 if cmd.arg_hint else 0) + len(cmd.arg_hint)
         if width > max_name:
             max_name = width
 
-    for cmd in sorted(COMMANDS, key=lambda c: c.name):
+    for cmd in commands:
         hint = f" {cmd.arg_hint}" if cmd.arg_hint else ""
         lhs = f"  /{cmd.name}{hint}"
         aliases = (

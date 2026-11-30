@@ -38,9 +38,12 @@ permissions:
 # MCP servers in <home>/mcp.json. Default home is ~/.zeroagent.
 extensions:
   enabled: true
-  # Detect plugin / mcp.json / topology changes at every turn.
+  # Detect plugin / mcp.json / topology changes when a task ends.
+  # Turn boundaries deliberately do not reload: a mid-edit source tree would
+  # otherwise be imported while the agent is still writing it.
   hot_reload: true
-  # Validate and hot-restart the process when core Python code changes.
+  # Allow core Python changes to hot-restart the process. Automatic task
+  # boundaries never exec; use /update workflow or the next launch instead.
   core_restart: true
   home: ~/.zeroagent
   # Extra paths that require human approval before the agent writes them
@@ -62,7 +65,7 @@ extensions:
   # contract: if that sandbox is unavailable the command is refused instead of
   # running unisolated. Set "off" to accept the risk explicitly.
   # Takes effect on config reload (registry rebuild); protected_writes is refreshed
-  # on every reload; enabled/home are re-applied at the next turn boundary
+  # on every reload; enabled/home are re-applied at the next task boundary
   # (hot_reload).
   # 注意：YAML 1.1 会把未加引号的 off/on 解析成布尔，建议写成 "off"。
   sandbox: "auto"

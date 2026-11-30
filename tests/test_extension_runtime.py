@@ -392,6 +392,74 @@ class TestBuiltins:
         ) is not None
 
 
+class TestCommandsAndPanels:
+    def test_plugin_registers_command_and_panel(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path / "extensions" / "demo.py",
+            (
+                "from zero_agent.extensions.events import UiField\n"
+                "def setup(ctx):\n"
+                "    ctx.command(name='hello', handler=lambda args, agent: f'hi {args}',\n"
+                "                description='say hi', aliases=('hi',))\n"
+                "    ctx.command(name='im', handler=lambda args, agent: '', scope='channel')\n"
+                "    ctx.ui_panel(id='demo', label='Demo', mount='settings', order=5,\n"
+                "                 fields=(UiField(key='token', label='Token', secret=True),))\n"
+            ),
+        )
+        runtime = _runtime(tmp_path)
+
+        assert runtime.load_all() == 1
+        frontend = runtime.iter_commands(scope="frontend")
+        assert [spec.name for spec in frontend] == ["hello"]
+        assert frontend[0].aliases == ("hi",)
+        assert [spec.name for spec in runtime.iter_commands(scope="channel")] == ["im"]
+        panels = runtime.ui_panels(mount="settings")
+        assert [panel.id for panel in panels] == ["demo"]
+        assert panels[0].fields[0].secret is True
+
+        runtime.unload_owner("demo")
+        assert runtime.iter_commands() == []
+        assert runtime.ui_panels() == []
+
+    def test_reregistering_replaces_instead_of_duplicating(
+        self, tmp_path: Path,
+    ) -> None:
+        _write(
+            tmp_path / "extensions" / "demo.py",
+            (
+                "def setup(ctx):\n"
+                "    ctx.command(name='hello', handler=lambda args, agent: 'v1')\n"
+                "    ctx.command(name='hello', handler=lambda args, agent: 'v2')\n"
+                "    ctx.ui_panel(id='p', label='v1')\n"
+                "    ctx.ui_panel(id='p', label='v2')\n"
+            ),
+        )
+        runtime = _runtime(tmp_path)
+
+        runtime.load_all()
+
+        commands = runtime.iter_commands()
+        assert len(commands) == 1
+        assert commands[0].handler("", None) == "v2"
+        panels = runtime.ui_panels()
+        assert len(panels) == 1
+        assert panels[0].label == "v2"
+
+    def test_unknown_command_scope_is_ignored(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path / "extensions" / "demo.py",
+            (
+                "def setup(ctx):\n"
+                "    ctx.command(name='bad', handler=lambda args, agent: '', scope='nowhere')\n"
+            ),
+        )
+        runtime = _runtime(tmp_path)
+
+        runtime.load_all()
+
+        assert runtime.iter_commands() == []
+
+
 class TestRelease:
     def test_release_clears_everything(self, tmp_path: Path) -> None:
         _write(
@@ -405,12 +473,16 @@ class TestRelease:
                 "    def guard(call):\n"
                 "        return ctx.block('no')\n"
                 "    ctx.prompt_block('p', lambda: 'x')\n"
+                "    ctx.command(name='plugcmd', handler=lambda args, agent: 'ok')\n"
+                "    ctx.ui_panel(id='plugpanel', label='Plug')\n"
             ),
         )
         registry = _make_registry()
         runtime = _runtime(tmp_path, registry)
         runtime.load_all()
         assert registry.get("plug") is not None
+        assert runtime.iter_commands()
+        assert runtime.ui_panels()
 
         runtime.release()
 
@@ -418,6 +490,8 @@ class TestRelease:
         assert runtime.loaded_names == []
         assert _gate_reason(runtime, "code_run", {}) is None
         assert runtime.collect_prompt_blocks() == []
+        assert runtime.iter_commands() == []
+        assert runtime.ui_panels() == []
 
 
 class TestSkillsIndexCache:

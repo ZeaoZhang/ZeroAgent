@@ -231,8 +231,9 @@ class AgentConfig:
             仅在 [browser] 可选运行时可用时注册.
         sandbox_mode: code_run 的进程沙箱模式 "off" | "auto" | "macos" | "linux".
         permission_mode: 工具门控模式 "ask" | "full"；full 绕过全部扩展门控.
-        extensions_hot_reload: 每轮自动同步 plugin / mcp.json 变化.
-        extensions_core_restart: 核心 Python 代码变化后自动热重启.
+        extensions_hot_reload: 任务结束后自动同步 plugin / mcp.json 变化.
+        extensions_core_restart: 允许核心 Python 代码变化后热重启（任务边界
+            不自动执行；手动 ``/update workflow`` 或下一次启动生效）.
         safety_protected_paths: 追加到不可逆破坏底线的写入保护路径
             (``safety.protected_paths``)；默认清单见 ``zero_agent.core.safety``.
         safety_allow_paths: 从底线里解禁的路径（``safety.allow_paths``），

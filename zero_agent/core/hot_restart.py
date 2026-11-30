@@ -120,12 +120,23 @@ def validate_core(root: Optional[Path] = None) -> tuple[bool, str]:
             return False, f"{path}:{exc.lineno}: {exc.msg}"
         except (OSError, UnicodeDecodeError) as exc:
             return False, f"{path}: {exc}"
+    # 必须覆盖「进程真正会加载、且启动后不会再被 import 校验」的模块：
+    # core.agent 对 extensions.runtime 是延迟导入，只导入 core.agent 的
+    # 冒烟测试会漏掉扩展模块里的 ImportError，热重启后新进程才崩。
+    smoke_imports = ", ".join((
+        "zero_agent",
+        "zero_agent.core.agent",
+        "zero_agent.core.loop",
+        "zero_agent.extensions.runtime",
+        "zero_agent.extensions.context",
+        "zero_agent.runners.cli",
+    ))
     try:
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import zero_agent, zero_agent.core.agent, zero_agent.runners.cli",
+                f"import {smoke_imports}",
             ],
             cwd=str(base.parent),
             env={

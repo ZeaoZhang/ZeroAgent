@@ -200,12 +200,13 @@ def setup(ctx):
 | 字段 | 生效方式 |
 | --- | --- |
 | `sandbox` | 热重载时随 registry 重建立即生效 |
-| `enabled` / `home` | 下一轮 turn 边界自动应用（§15.1） |
+| `enabled` / `home` | 下一次任务边界（开始或结束）自动应用（§15.1） |
 
 生命周期与卸载：`ZeroAgent.close()` 调用 `ExtensionRuntime.release()`，
 撤销插件工具、门控与提示词块，并执行卸载回调（关闭 MCP 子进程）；可重复调用。
 CLI 退出、桌面端删除/重置会话时显式调用，进程退出时另有 `atexit` 兜底。
-插件在每轮同步中热加载/热卸载（§15.1），改代码无需重启进程。
+插件在任务边界的同步中热加载/热卸载（§15.1），改代码无需重启进程；
+任务进行中不重载，避免把只改了一半的源码导入进程。
 
 ### 6.6 `ctx` 接口（对外唯一契约）
 
@@ -219,9 +220,13 @@ CLI 退出、桌面端删除/重置会话时显式调用，进程退出时另有
 | `ctx.on_tool_call` | 门控型，可放行、改参、阻断 | 插件 |
 | `ctx.on_tool_result` | 变换型，可改结果 | 插件 |
 | `ctx.prompt_block(name, factory)` | 贡献系统提示词块 | 插件 |
+| `ctx.command(name, handler, ..., scope="frontend"\|"channel")` | 注册 slash 命令；`frontend` 进出 CLI/TUI/桌面的索引与 `/help` | 插件 |
+| `ctx.ui_panel(id, label, fields=..., actions=..., mount=..., order=...)` | 声明前端设置面板；读写 handler 放 `runtime.services["ui:<id>"]` | 插件 |
 | `ctx.block(reason)` / `ctx.confirm(question, candidates=..., scope=...)` | 门控回调的返回值：拒绝 / 请求人类批准 | — |
 
-接口刻意保持小：**工具、提示词、请求、工具调用、工具结果，五类**。其余能力通过这五类组合实现。
+接口刻意保持小：**工具、提示词、请求、工具调用、工具结果，五类**，外加命令与
+界面两个声明式贡献点；其余能力通过组合实现。扩展命令与内置命令共享同一个
+名字索引，内置命令优先，插件无法静默替换 `/exit`、`/help`。
 `ctx.confirm` 不是独立通道，而是 `on_tool_call` 门控的返回值；批准后由任务等待/恢复链路续跑。
 
 通知型回调是**只读契约**：每个回调拿到的是负载的深拷贝（运行期对象如
@@ -612,9 +617,9 @@ extensions:
 | 门控误伤 | 门控过严会阻断正常任务 | 门控结果可观测（日志 + 事件），先宽后紧 |
 | 审批疲劳 | 过多确认会让用户点“同意”成习惯 | 按路径策略批量授权（`scope` + TTL + 任务绑定），只对高风险单次确认 |
 | MCP 工具过多 | `tools/list` 的结果全部注册进 registry，tools schema 会随 server 工具数线性膨胀（**当前未缓解**） | 仅配置实际需要的 server；后续可做按需展开 |
-| 写插件即执行 | `full`（默认）+ 每轮插件同步：模型写 `<home>/extensions/*.py` 后下一轮即被导入，等价进程内任意代码执行（`full` 下 `permission_gate` 完全不执行，没有任何门控能拦；`safety.py` 底线只拦系统/凭据/数据/`.git`，不拦仓库源码与插件） | 需要人类把关时设 `permissions.mode: ask`；需要隔离时用 `extensions.sandbox`；不要把 `ZA_DESKTOP_BRIDGE_TOKEN` 之类凭据放进环境变量 |
+| 写插件即执行 | `full`（默认）+ 任务结束插件同步：模型写 `<home>/extensions/*.py` 后任务结束即被导入，等价进程内任意代码执行（`full` 下 `permission_gate` 完全不执行，没有任何门控能拦；`safety.py` 底线只拦系统/凭据/数据/`.git`，不拦仓库源码与插件） | 需要人类把关时设 `permissions.mode: ask`；需要隔离时用 `extensions.sandbox`；不要把 `ZA_DESKTOP_BRIDGE_TOKEN` 之类凭据放进环境变量 |
 | 核心代码热重启无监督 | `os.execv` 后新进程若在启动阶段崩溃，没有看护进程会重新拉起，检查点留在磁盘上等人处理 | 重启前的 `validate_core`（语法 + 子进程 import）先挡掉大部分；预算 10 分钟 5 次防重启循环 |
-| 每次 turn 的签名成本 | `core_signature` 全量 stat `zero_agent/**/*.py`（本地约 137 文件、~120 ms），桌面多会话叠加 | 命中变化才重启；后续可换目录级 watch |
+| 每个任务边界的签名成本 | `core_signature` 全量 stat `zero_agent/**/*.py`（本地约 137 文件、~120 ms），桌面多会话叠加 | 命中变化才重启；后续可换目录级 watch |
 
 未决问题：
 
@@ -648,9 +653,12 @@ skills / SOP / plugins / `mcp.json` / 核心代码的**真实路径**、生效�
 `zero_agent/`、`config.example.yaml`、`docs/` 与 `tests/`，禁止 `/Users/<name>`、
 `/home/<name>` 这类字面量回归，并验证记号展开、shell 环境变量与提示词渲染。
 
-### 15.1 每轮同步（`reload_workflow`）
+### 15.1 任务边界同步（`reload_workflow`）
 
-`AgentLoop` 在每次 turn 边界调用 `ZeroAgent.reload_workflow()`：
+`ZeroAgent.run()` 在任务开始与结束各同步一次；`AgentLoop` 的每个 turn 边界
+**不再**同步。原因是模型修改源码时，一轮结束往往只完成了一部分（例如刚改完
+`import`，实现还没落地），此时重载会把半成品导入进程，甚至热重启进一个无法
+启动的版本。任务结束后再同步，下一次任务自然使用新代码。
 
 | 对象 | 判定 | 动作 |
 | --- | --- | --- |
@@ -658,9 +666,14 @@ skills / SOP / plugins / `mcp.json` / 核心代码的**真实路径**、生效�
 | `extensions.enabled/home/browser` | 拓扑三元组变化 | 换 home、卸/装内置扩展（`browser` 变化强制重装 `browser_tools`）、按需重载全部插件 |
 | 插件 | 入口文件（单文件）或包目录内每个 `*.py` 的 `mtime_ns + size` 摘要变化 | 执行 teardown、撤销注册、清 `sys.modules` 与 `pyc`、重新 `setup` |
 | `mcp.json` | `mtime_ns + size` 变化 | 重跑 `mcp_client.setup`（关旧子进程、拉新 server） |
-| 核心代码 | `zero_agent/**/*.py` 全量摘要变化 | 校验 → 写检查点 → `os.execv` |
+| 核心代码 | `zero_agent/**/*.py` 全量摘要变化 | 仅记录；自动任务边界**不**执行 `os.execv` |
 
-只同步有变化的东西：签名未变时一次 turn 只做一轮 stat。`extensions.hot_reload: false` 时插件与 MCP 不参与，config 与核心代码仍生效。
+任务边界只同步 config / 插件 / MCP / 拓扑，不触发核心热重启：`run()` 的
+生成器还没把最终结果交回前端，此时 `os.execv` 会杀进程并可能丢失最后一条
+回复。核心代码改动由手动 `/update workflow`（带检查点重启）或下一次进程
+启动生效。
+
+只同步有变化的东西：签名未变时每个任务边界只做一轮 stat。`extensions.hot_reload: false` 时插件与 MCP 不参与，config 仍生效。
 
 两条容易踩空的细节：
 
@@ -669,7 +682,7 @@ skills / SOP / plugins / `mcp.json` / 核心代码的**真实路径**、生效�
   后 `importlib.reload`，否则 `import_module` 只是从 `sys.modules` 取回旧对象，
   源码改动永远读不到。拓扑变化（`enabled/home/browser`）触发的重装同样走这条路，
   所以“重装即重读代码”。
-- **失败的插件不会每轮重试。** 插件签名在尝试加载**之前**记录，`setup` 抛异常
+- **失败的插件不会每次同步重试。** 插件签名在尝试加载**之前**记录，`setup` 抛异常
   也留档：同一份坏代码只尝试一次，文件改动或 `/update workflow`（`force=True`）
   才重试。排错流程因此是「改文件 → 自动重试」或「改完 `/update workflow`」。
 - **底线层不挡自我升级。** 仓库源码、workspace、临时目录都不在
@@ -680,8 +693,10 @@ skills / SOP / plugins / `mcp.json` / 核心代码的**真实路径**、生效�
 ### 15.2 核心热重启
 
 1. `validate_core()`：先 `compile()` 每个核心模块（语法），再起一个短命子进程
-   `import zero_agent, zero_agent.core.agent, zero_agent.runners.cli`（import 期错误）。
-   失败则本签名记为 blocked，不再每轮重试，直到下一次文件变化。
+   `import` 核心入口与运行时模块（含延迟导入的 `zero_agent.extensions.runtime`
+   与 `zero_agent.extensions.context`）。只导入 `core.agent` 会漏掉扩展模块的
+   `ImportError`，热重启后的新进程才崩。
+   失败则本签名记为 blocked，不再每次同步重试，直到下一次文件变化。
 2. `save_checkpoint(status="running", restart=True)`：history、`pending_messages`、
    handler working / history_info、task contract、evidence ledger、等待状态、
    模式上下文（task/func 的续跑参数）、重启时间戳。**只在有运行中任务

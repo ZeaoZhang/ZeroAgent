@@ -31,12 +31,14 @@ from zero_agent.core.config import normalize_permission_mode
 from zero_agent.extensions.context import ExtensionContext
 from zero_agent.extensions.events import (
     ApprovalRequired,
+    CommandSpec,
     ExtensionVeto,
     LlmRequest,
     PromptBlock,
     ToolCall,
     ToolCallVerdict,
     ToolResult,
+    UiPanel,
 )
 from zero_agent.tools.registry import ToolDefinition, ToolRegistry
 
@@ -240,6 +242,10 @@ class ExtensionRuntime:
         self._llm_request: List[Tuple[str, TransformCallback]] = []
         self._prompt_blocks: List[Tuple[str, str, PromptFactory]] = []
         self._tool_defs: List[Tuple[str, ToolDefinition]] = []
+        # 扩展贡献的 slash 命令与前端面板；与 _tool_defs 一样按 owner 归属，
+        # 走 _purge_owner 统一撤销。
+        self._commands: List[Tuple[str, CommandSpec]] = []
+        self._ui_panels: List[Tuple[str, UiPanel]] = []
         # 内置扩展（permission_gate 等）的归属；它们不经 load_all 加载，
         # 单独记录才能在 release() 时一并撤销
         self._builtin_owners: List[str] = []
@@ -558,6 +564,12 @@ class ExtensionRuntime:
         self._prompt_blocks = [
             item for item in self._prompt_blocks if item[0] != owner
         ]
+        self._commands = [
+            item for item in self._commands if item[0] != owner
+        ]
+        self._ui_panels = [
+            item for item in self._ui_panels if item[0] != owner
+        ]
         for event in list(self._notify):
             self._notify[event] = [
                 item for item in self._notify[event] if item[0] != owner
@@ -619,6 +631,8 @@ class ExtensionRuntime:
         self._llm_request.clear()
         self._prompt_blocks.clear()
         self._tool_defs.clear()
+        self._commands.clear()
+        self._ui_panels.clear()
         self._approvals.clear()
         self._scope_grants.clear()
         self.services.clear()
@@ -695,6 +709,79 @@ class ExtensionRuntime:
     ) -> None:
         """订阅提示词块."""
         self._prompt_blocks.append((owner, name, factory))
+
+    # ---- 命令与界面贡献 -------------------------------------------------
+
+    def register_command(self, owner: str, spec: CommandSpec) -> None:
+        """登记一条插件 slash 命令.
+
+        同名命令以最后一次注册为准（同一插件重跑 ``setup`` 不会留下重复项）；
+        与内置命令的冲突由前端索引裁决，内置命令优先。
+
+        Args:
+            owner: 插件名.
+            spec: 命令声明.
+        """
+        if spec.scope not in {"frontend", "channel"}:
+            _logger.warning(
+                "扩展 %s 的命令 /%s 声明了未知 scope=%r，已忽略",
+                owner,
+                spec.name,
+                spec.scope,
+            )
+            return
+        self._commands = [
+            (item_owner, item_spec)
+            for item_owner, item_spec in self._commands
+            if not (item_owner == owner and item_spec.name == spec.name)
+        ]
+        self._commands.append((owner, spec))
+
+    def iter_commands(self, scope: Optional[str] = None) -> List[CommandSpec]:
+        """返回已注册的插件命令.
+
+        Args:
+            scope: 给定时只返回该作用域的命令（``frontend`` / ``channel``）；
+                None 返回全部.
+
+        Returns:
+            命令声明列表；每个插件同名命令只保留最新一条.
+        """
+        return [
+            spec
+            for _owner, spec in self._commands
+            if scope is None or spec.scope == scope
+        ]
+
+    def register_ui_panel(self, owner: str, panel: UiPanel) -> None:
+        """登记一个插件前端面板（同 owner + id 覆盖旧声明）.
+
+        Args:
+            owner: 插件名.
+            panel: 面板声明.
+        """
+        self._ui_panels = [
+            (item_owner, item_panel)
+            for item_owner, item_panel in self._ui_panels
+            if not (item_owner == owner and item_panel.id == panel.id)
+        ]
+        self._ui_panels.append((owner, panel))
+
+    def ui_panels(self, mount: Optional[str] = None) -> List[UiPanel]:
+        """返回已注册的前端面板，按 ``order`` 排序.
+
+        Args:
+            mount: 给定时只返回挂载在该位置的面板.
+
+        Returns:
+            面板声明列表.
+        """
+        panels = [
+            panel
+            for _owner, panel in self._ui_panels
+            if mount is None or panel.mount == mount
+        ]
+        return sorted(panels, key=lambda panel: (panel.order, panel.id))
 
     # ---- 事件分发 -------------------------------------------------------
 

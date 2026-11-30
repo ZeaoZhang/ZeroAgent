@@ -16,7 +16,14 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, Generator, List, Optional
 
-from zero_agent.extensions.events import ApprovalRequired, ExtensionVeto
+from zero_agent.extensions.events import (
+    ApprovalRequired,
+    CommandSpec,
+    ExtensionVeto,
+    UiAction,
+    UiField,
+    UiPanel,
+)
 from zero_agent.tools.registry import ToolDefinition
 
 _logger = logging.getLogger("zero_agent.extensions")
@@ -127,6 +134,86 @@ class ExtensionContext:
             return fn
 
         return decorator
+
+    # ---- 命令与界面贡献 -------------------------------------------------
+
+    def command(
+        self,
+        *,
+        name: str,
+        handler: Callable[..., Any],
+        description: str = "",
+        arg_hint: str = "",
+        aliases: tuple[str, ...] = (),
+        scope: str = "frontend",
+    ) -> CommandSpec:
+        """注册一条 slash 命令.
+
+        命令随插件卸载一起撤销，不需要返回值清理。``scope="frontend"`` 的
+        命令出现在 CLI/TUI/桌面端的 ``/help`` 与分发器中；``scope="channel"``
+        留给 IM 通道自己的命令表。
+
+        Args:
+            name: 命令名（不含前导 ``/``）.
+            handler: ``(args: str, agent: ZeroAgent) -> str``.
+            description: 帮助文本.
+            arg_hint: 参数提示.
+            aliases: 备用命令名.
+            scope: ``frontend`` 或 ``channel``.
+
+        Returns:
+            注册的 :class:`CommandSpec`，便于直接复用.
+        """
+        spec = CommandSpec(
+            name=name,
+            handler=handler,
+            description=description,
+            arg_hint=arg_hint,
+            aliases=tuple(aliases),
+            scope=scope,
+        )
+        self.runtime.register_command(self.name, spec)
+        return spec
+
+    def ui_panel(
+        self,
+        *,
+        id: str,
+        label: str,
+        description: str = "",
+        fields: tuple[UiField, ...] | list[UiField] = (),
+        actions: tuple[UiAction, ...] | list[UiAction] = (),
+        mount: str = "settings",
+        order: int = 100,
+    ) -> UiPanel:
+        """声明一个前端设置面板.
+
+        面板本身只描述形状；读写与操作逻辑放在
+        ``runtime.services[f"ui:{id}"]``，由前端路由统一分派。
+
+        Args:
+            id: 面板标识.
+            label: 面板标题.
+            description: 面板说明.
+            fields: 可编辑字段.
+            actions: 可触发的操作.
+            mount: 挂载位置.
+            order: 同 mount 内排序权重.
+
+        Returns:
+            注册的 :class:`UiPanel`.
+        """
+        panel = UiPanel(
+            id=id,
+            label=label,
+            description=description,
+            fields=tuple(fields),
+            actions=tuple(actions),
+            mount=mount,
+            order=order,
+        )
+        self.runtime.register_ui_panel(self.name, panel)
+        return panel
 
     # ---- 通知型扩展点 ---------------------------------------------------
 

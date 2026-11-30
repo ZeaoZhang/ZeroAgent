@@ -778,7 +778,27 @@ class ZeroAgent:
             return terminal
         finally:
             self._is_running_task = False
+            self._sync_after_session()
 
+    def _sync_after_session(self) -> None:
+        """在任务结束后同步本次会话期间发生的配置与扩展变化.
+
+        热更新刻意放在任务边界而不是每个 turn 边界：模型改代码时一轮结束
+        通常只完成了一部分（例如刚改完 import、实现还没落地），此时重载会把
+        半成品导入进程，甚至热重启进无法启动的版本。任务结束后再同步，
+        下一次任务自然使用新代码。
+
+        核心代码热重启不在这里执行：``allow_core_restart=False`` 只同步
+        config / 插件 / MCP / 拓扑。``os.execv`` 会替换整个进程，若在生成器
+        返回前触发，前端可能收不到最终结果；核心代码改动由手动
+        ``/update workflow`` 或下一次进程启动生效。
+
+        同步失败只记录日志：任务已经结束，不能因为热更新异常把它判为失败。
+        """
+        try:
+            self.reload_workflow(allow_core_restart=False)
+        except Exception:  # noqa: BLE001 - 热更新失败不得影响已结束的任务
+            _logger.warning("任务结束后的热更新失败，已跳过", exc_info=True)
 
     def clear_pending_task(self) -> None:
         """Discard a task paused for user input."""

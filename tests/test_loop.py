@@ -1156,6 +1156,49 @@ class TestAgentLoop:
         assert mock_handler.cwd == original_cwd
         assert loop.tools_schema == [{"stable": True}]
 
+    def test_turn_boundary_never_reloads_workflow(
+        self,
+        mock_handler: BaseHandler,
+    ) -> None:
+        """Turn 边界不得热更新：半成品代码会把进程带进坏状态."""
+        _set_open_contract(mock_handler)
+        _add_success_evidence(mock_handler)
+        client = _make_mock_client([
+            MockResponse(
+                content="",
+                tool_calls=[MockToolCall(
+                    function=MockFunction(
+                        name="echo", arguments='{"message":"step"}',
+                    ),
+                    id="call_step",
+                )],
+            ),
+            _complete_response("Final answer.", [1]),
+        ])
+
+        class ReloadSpy:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def reload_workflow(self, **kwargs):
+                self.calls += 1
+                raise AssertionError("AgentLoop must not reload at turn boundaries")
+
+        agent = ReloadSpy()
+        loop = AgentLoop(
+            client=client,
+            handler=mock_handler,
+            tools_schema=[],
+            max_turns=5,
+            verbose=False,
+            agent=agent,
+        )
+
+        terminal = _exhaust(loop.run("system", "hello"))
+
+        assert terminal.status is TerminalStatus.COMPLETED
+        assert agent.calls == 0
+
 
 def test_effective_tools_schema_hides_vision_for_vision_client(mock_handler: BaseHandler) -> None:
     client = _make_mock_client([])

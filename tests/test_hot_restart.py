@@ -460,6 +460,78 @@ class TestReloadWorkflow:
         finally:
             agent.close()
 
+    def test_session_end_sync_syncs_without_core_restart(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """任务结束只同步 config / 插件，不用 exec 抢在结果交付之前."""
+        agent = TestCheckpoint()._agent(tmp_path)
+        try:
+            calls: list[dict] = []
+            monkeypatch.setattr(
+                agent,
+                "reload_workflow",
+                lambda **kwargs: calls.append(kwargs) or {},
+            )
+
+            agent._sync_after_session()
+
+            assert calls == [{"allow_core_restart": False}]
+        finally:
+            agent.close()
+
+    def test_session_end_sync_failure_does_not_fail_task(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        agent = TestCheckpoint()._agent(tmp_path)
+        try:
+            def boom(**kwargs):
+                raise RuntimeError("plugin exploded")
+
+            monkeypatch.setattr(agent, "reload_workflow", boom)
+
+            agent._sync_after_session()  # must not raise
+        finally:
+            agent.close()
+
+    def test_run_syncs_at_task_end_not_between_turns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        agent = TestCheckpoint()._agent(tmp_path)
+        try:
+            calls: list[dict] = []
+            monkeypatch.setattr(
+                agent,
+                "reload_workflow",
+                lambda **kwargs: calls.append(kwargs) or {},
+            )
+
+            class FakeLoop:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, **kwargs):
+                    yield {"turn": 1}
+                    yield {"turn": 2}
+                    return TerminalEvent(status=TerminalStatus.COMPLETED)
+
+            monkeypatch.setattr("zero_agent.core.agent.AgentLoop", FakeLoop)
+
+            list(agent.run("do work"))
+
+            # 入口一次 + 任务结束一次；两次都不允许核心热重启。
+            assert calls == [
+                {"allow_core_restart": False},
+                {"allow_core_restart": False},
+            ]
+        finally:
+            agent.close()
+
 
     def test_cli_restore_returns_continuation_prompt(
         self,
@@ -762,6 +834,28 @@ class TestHotRestartValidation:
 
         assert ok is False
         assert "bad.py" in error
+
+    def test_smoke_import_covers_lazily_imported_extensions(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """只导入 core.agent 会漏掉 extensions.runtime 的 ImportError."""
+        from types import SimpleNamespace
+
+        captured: dict[str, list[str]] = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(hot_restart.subprocess, "run", fake_run)
+
+        ok, error = hot_restart.validate_core()
+
+        assert (ok, error) == (True, "")
+        code = captured["cmd"][2]
+        assert "zero_agent.extensions.runtime" in code
+        assert "zero_agent.extensions.context" in code
 
     def test_cli_hot_restart_writes_checkpoint_and_execs(
         self,

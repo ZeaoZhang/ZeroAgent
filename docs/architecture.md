@@ -98,12 +98,14 @@ LLM 返回 tool_calls → ToolRegistry.dispatch()
 但由代码显式安装；`browser_tools` 是其中之一，由 `extensions.browser` 控制，
 把 `web_*` 工具从默认工具面里拆出去。
 
-加载之后并不固化：`AgentLoop` 在每个 turn 边界调用 `ZeroAgent.reload_workflow()`，
-按内容签名同步 config / 插件（含目录插件包内任意 `*.py`）/ `mcp.json` /
-`extensions.{enabled,home,browser}`。核心代码（`zero_agent/**/*.py`）变化时先做
-语法与子进程 import 校验，再 `os.execv` 热重启；有运行中任务时先写检查点，新进程
-从检查点恢复 history、working memory、task contract 与证据账本后续跑（预算 10 分钟
-5 次），空闲时直接重启、不恢复对话。
+加载之后并不固化：`ZeroAgent.run()` 在任务开始与结束的边界调用
+`reload_workflow()`，按内容签名同步 config / 插件（含目录插件包内任意 `*.py`）/
+`mcp.json` / `extensions.{enabled,home,browser}`。turn 进行中不重载：模型改代码时
+一轮结束常常只改了一半，提前导入会把半成品带进进程。自动任务边界不执行核心
+热重启（生成器尚未把最终结果交回前端），核心代码（`zero_agent/**/*.py`）变化由
+手动 `/update workflow` 或下一次进程启动生效；重启前先做语法与子进程 import
+校验，有运行中任务时写检查点，新进程从检查点恢复 history、working memory、
+task contract 与证据账本后续跑（预算 10 分钟 5 次），空闲时直接重启、不恢复对话。
 权限门控的 `permissions.mode` 决定是否执行这一层：`full`（默认）不执行任何
 `on_tool_call` 门控，`ask` 才启用审批与拦截。与模式无关的两层是：
 `extensions.sandbox`（`code_run` 的进程沙箱）和 `zero_agent/core/safety.py`

@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from zero_agent.core.types import CompletionCertificate, TaskMode
 from zero_agent.frontends.commands import _builtins
@@ -447,20 +447,64 @@ def resolve_ready_plan(agent: "ZeroAgent") -> tuple[str, str] | None:
 
 # ── Dispatcher ────────────────────────────────────────────────────────
 
-# Build a name→CommandDef lookup for O(1) dispatch.
-_name_index: dict[str, CommandDef] | None = None
+
+def _spec_to_command_def(spec: Any) -> CommandDef:
+    """Adapt an extension ``CommandSpec`` to a frontend ``CommandDef``."""
+
+    return CommandDef(
+        name=spec.name,
+        handler=spec.handler,
+        description=getattr(spec, "description", ""),
+        arg_hint=getattr(spec, "arg_hint", ""),
+        aliases=list(getattr(spec, "aliases", ()) or ()),
+    )
 
 
-def _build_index() -> dict[str, CommandDef]:
-    """Build the name-to-CommandDef lookup dict."""
-    global _name_index
-    if _name_index is None:
-        _name_index = {}
-        for cmd in COMMANDS:
-            _name_index[cmd.name] = cmd
-            for alias in cmd.aliases:
-                _name_index[alias] = cmd
-    return _name_index
+def _build_index(agent: "ZeroAgent | None" = None) -> dict[str, CommandDef]:
+    """Build the name-to-CommandDef lookup dict.
+
+    The index is rebuilt on every call on purpose.  Extension commands are
+    registered and torn down at runtime, so a module-level cache would both
+    hide freshly registered commands and keep serving stale ones after an
+    extension reload.
+
+    Built-in commands win on name collisions: an extension can extend the
+    surface but never silently replace ``/exit`` or ``/help``.
+
+    Args:
+        agent: Optional ``ZeroAgent``; when it exposes ``extensions``, the
+            frontend-scoped commands contributed by extensions are merged in.
+
+    Returns:
+        Mapping of command name (and alias) to :class:`CommandDef`.
+    """
+
+    index: dict[str, CommandDef] = {}
+    for cmd in COMMANDS:
+        index[cmd.name] = cmd
+        for alias in cmd.aliases:
+            index[alias] = cmd
+
+    extensions = getattr(agent, "extensions", None)
+    iter_commands = getattr(extensions, "iter_commands", None)
+    if callable(iter_commands):
+        try:
+            specs = iter_commands(scope="frontend")
+        except Exception as exc:  # noqa: BLE001 - 扩展故障不得拖垮内置命令
+            logger.warning("扩展命令枚举失败，已忽略: %s", exc)
+            specs = ()
+        for spec in specs:
+            if spec.name in index:
+                logger.warning(
+                    "扩展命令 /%s 与内置命令同名，已忽略", spec.name
+                )
+                continue
+            definition = _spec_to_command_def(spec)
+            index[definition.name] = definition
+            for alias in definition.aliases:
+                index.setdefault(alias, definition)
+
+    return index
 
 
 # ── Exit detection ────────────────────────────────────────────────────
@@ -506,7 +550,7 @@ def handle_command(cmd: str, agent: "ZeroAgent") -> str:
     action = parts[0].lower()
     args = parts[1] if len(parts) > 1 else ""
 
-    index = _build_index()
+    index = _build_index(agent)
 
     # Handle /session.xxx=yyy syntax.
     if action.startswith("session.") or action == "session":

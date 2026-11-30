@@ -156,34 +156,9 @@ class AgentLoop:
                 display_turn = self.turn_offset + turn
                 yield {"turn": display_turn}
 
-                if self._agent is not None:
-                    reload_workflow = getattr(self._agent, "reload_workflow", None)
-                    if callable(reload_workflow):
-                        note = getattr(self._agent, "note_pending_messages", None)
-                        if callable(note):
-                            note(messages)
-                        report = reload_workflow()
-                        if report.get("core_restart_error"):
-                            yield f"[hot-restart] {report['core_restart_error']}\n"
-                        if report.get("core_restart") == "requested":
-                            # 进程即将被 exec 替换：不要发起一次注定作废的 LLM 请求。
-                            terminal = TerminalEvent(
-                                status=TerminalStatus.CANCELLED,
-                                reason="hot_restart",
-                                turn=display_turn,
-                            )
-                            break
-                        if report.get("config") or report.get("tools_changed"):
-                            # tool schema 已由 reload_workflow 刷到 self.loop 上；
-                            # 这里只接管重建后的 client。
-                            self.client = self._agent.client
-                            self.handler.client = self.client
-                    else:
-                        # 兼容仅实现 reload_config 的旧式 agent 适配层
-                        reload_config = getattr(self._agent, "reload_config", None)
-                        if callable(reload_config) and reload_config():
-                            self.client = self._agent.client
-                            self.handler.client = self.client
+                # 热更新（config / 插件 / MCP）只在任务完成边界由
+                # ZeroAgent.run() 触发：一轮结束时源码往往只改了一半，
+                # 在这里重载会把半成品导入进程甚至热重启进坏代码。
 
                 self.handler.current_turn = display_turn
                 if self.verbose:

@@ -392,6 +392,52 @@ class TestBuildIndex:
                     f"Alias '{alias}' does not point to '{cmd.name}'"
 
 
+class TestExtensionCommands:
+    """扩展命令必须进入同一个索引、可分发、可出现在 /help。"""
+
+    def _agent(self):
+        from types import SimpleNamespace
+
+        from zero_agent.extensions.events import CommandSpec
+        from zero_agent.extensions.runtime import ExtensionRuntime
+        from zero_agent.tools.registry import ToolRegistry
+
+        runtime = ExtensionRuntime(registry=ToolRegistry())
+        runtime.register_command(
+            "demo",
+            CommandSpec(
+                name="hello",
+                handler=lambda args, agent: f"hi {args}".rstrip(),
+                description="say hi",
+                arg_hint="<name>",
+                aliases=("hi",),
+            ),
+        )
+        return SimpleNamespace(extensions=runtime), runtime, CommandSpec
+
+    def test_extension_command_dispatches_by_name_and_alias(self):
+        from zero_agent.frontends.commands._builtins import handle_help
+
+        agent, _runtime, _spec = self._agent()
+
+        assert handle_command("/hello world", agent) == "hi world"
+        assert handle_command("/hi", agent) == "hi"
+
+        help_text = handle_help("", agent)
+        assert "/hello" in help_text
+        assert "say hi" in help_text
+
+    def test_builtin_command_wins_name_collision(self):
+        agent, runtime, CommandSpec = self._agent()
+        runtime.register_command(
+            "demo",
+            CommandSpec(name="help", handler=lambda args, agent: "shadowed"),
+        )
+
+        builtin_help = next(cmd for cmd in COMMANDS if cmd.name == "help")
+        assert _build_index(agent)["help"] is builtin_help
+
+
 # ── Non-session handle_command ────────────────────────────────────────
 
 
