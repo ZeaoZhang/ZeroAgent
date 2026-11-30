@@ -332,10 +332,9 @@ pytest tests/ -v
 - 异常遵循 `ZeroAgentError -> ConfigError / LLMError / ToolError` 层次。
 - 新功能需要补充或更新 `tests/` 中的测试。
 
-## Langfuse tracing
+## Langfuse 追踪
 
-Langfuse tracing is configured from the `langfuse` section in the project-local
-`config.yaml`:
+在项目根目录的 `config.yaml` 中填写 `langfuse` 段即可开启：
 
 ```yaml
 langfuse:
@@ -344,43 +343,23 @@ langfuse:
   host: https://us.cloud.langfuse.com
 ```
 
-Install the optional dependency when tracing is needed:
+需要先安装可选依赖：
 
 ```bash
 pip install -e ".[monitoring]"
 ```
 
-ZeroAgent creates one Langfuse client per Agent and traces every concrete
-LiteLLM call, including streaming, non-streaming, Vision, failover, and error
-paths. The active `config.yaml` is ignored by Git; do not commit real
-credentials.
+每个 Agent 创建一个 Langfuse client，追踪每一次实际的 LiteLLM 调用，覆盖流式、非流式、
+视觉、failover 与异常路径。`config.yaml` 已被 Git 忽略，不要把真实凭据提交进版本库。
 
-When `langfuse` is missing or the YAML section is absent/incomplete, tracing is
-a no-op and Agent execution continues normally. For direct plugin callers that
-do not provide an `AgentConfig`, the compatibility fallback reads:
+未安装 `langfuse`，或配置段缺失/不完整时，追踪降级为空操作，Agent 照常运行。直接调用插件、
+手上没有 `AgentConfig` 的场景回退读取以下环境变量：
 
 ```bash
 export LANGFUSE_PUBLIC_KEY=pk-xxx
 export LANGFUSE_SECRET_KEY=sk-xxx
 export LANGFUSE_HOST=https://us.cloud.langfuse.com
 ```
-
-### Langfuse MCP for Codex
-
-The project-scoped Codex configuration in `.codex/config.toml` connects to the
-official US Langfuse data MCP. Its local header helper reads the existing
-project-scoped credentials from the ignored `config.yaml` (or falls back to
-`LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` environment variables) and
-generates the Basic Auth header at runtime. Credentials are not stored in the
-tracked MCP configuration.
-
-Only read tools for observations, metrics, scores, prompts, datasets, and
-experiments are enabled. Trust this repository in Codex and restart the Codex
-session for the project MCP configuration to load. This configuration makes
-Langfuse tools available to Codex while working in this repository; it does not
-add MCP client support to ZeroAgent's own ACP/runtime.
-
-See the [official Langfuse MCP setup](https://langfuse.com/docs/api-and-data-platform/features/mcp-server).
 
 ## License
 
