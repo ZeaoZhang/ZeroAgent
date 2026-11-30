@@ -224,8 +224,9 @@ class AgentConfig:
             安全类扩展（permission_gate）始终生效.
         extensions_home: 扩展根目录，None 时使用 ``~/.zeroagent``.
         extensions_protected_writes: 额外的受保护写入前缀，修改前需人类同意.
-        extra_write_roots: 运行时附加的可写根（如 reflect 模块 WRITE_ROOTS 声明的
-            报告目录）；不来自 YAML，仅由 runner 注入.
+        extra_write_roots: 附加的沙箱可写根，来自 ``extensions.write_roots``
+            （支持 ``~`` 与相对配置目录的路径）与 runner 运行时注入（如 reflect
+            模块 WRITE_ROOTS 声明的报告目录）.
         browser_tools: 浏览器工具加载模式 "auto" | "on" | "off"；默认 auto，
             仅在 [browser] 可选运行时可用时注册.
         sandbox_mode: code_run 的进程沙箱模式 "off" | "auto" | "macos" | "linux".
@@ -418,6 +419,16 @@ class AgentConfig:
             if val and not os.path.isabs(val):
                 setattr(self, attr, os.path.normpath(os.path.join(base_dir, val)))
 
+        # extra_write_roots 是列表且常写成 ``~/.zeroagent``：不展开 ``~`` 就
+        # 会被沙箱的 ``_normalize_root`` 当成相对路径直接丢弃（静默失效）。
+        roots: list[str] = []
+        for raw in self.extra_write_roots:
+            expanded = os.path.expanduser(str(raw))
+            if not os.path.isabs(expanded):
+                expanded = os.path.join(base_dir, expanded)
+            roots.append(os.path.normpath(expanded))
+        self.extra_write_roots = roots
+
     @classmethod
     def from_env(cls) -> "AgentConfig":
         """从环境变量构建最小可用配置.
@@ -540,6 +551,9 @@ class AgentConfig:
             extensions_home=extensions_data.get("home"),
             extensions_protected_writes=_as_str_list(
                 extensions_data.get("protected_writes"), "protected_writes",
+            ),
+            extra_write_roots=_as_str_list(
+                extensions_data.get("write_roots"), "write_roots",
             ),
             browser_tools=_parse_browser_tools_mode(
                 extensions_data.get("browser", "auto"),

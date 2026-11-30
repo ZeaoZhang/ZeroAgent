@@ -189,7 +189,9 @@ def code_run(
         from zero_agent.extensions.sandbox import writable_roots
 
         roots = writable_roots(sandbox_root or cwd, sandbox_extra_roots or ())
-        yield f"[Sandbox] active (writable: {', '.join(roots)})\n"
+        # Sandbox success is an implementation detail. Emitting a banner on
+        # every code_run made command output noisy; keep it in debug logs.
+        _logger.debug("sandbox active (writable: %s)", ", ".join(roots))
 
     process = None
     try:

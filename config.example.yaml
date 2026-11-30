@@ -66,6 +66,23 @@ extensions:
   # (hot_reload).
   # 注意：YAML 1.1 会把未加引号的 off/on 解析成布尔，建议写成 "off"。
   sandbox: "auto"
+  # Extra writable roots for the code_run process sandbox. By default only
+  # workspace_dir, <project>/temp and the temp dir are writable, so managing
+  # ~/.zeroagent (install / update / remove skills, plugins, mcp.json) from
+  # code_run fails with EPERM. Listing it here grants write access for shell
+  # commands. "~" is expanded and relative paths resolve against this file's
+  # directory. Note this widens the sandbox only for code_run; the
+  # irreversible-damage floor still applies.
+  write_roots: []
+  # Example: let the agent manage its own extension home from the shell, plus
+  # install user-level CLI tools and reuse package-manager caches.
+  #   write_roots:
+  #     - ~/.zeroagent
+  #     - ~/.local/bin        # pip/uv user installs (CLI tools land here)
+  #     - ~/.local/lib
+  #     - ~/.cache            # pip / uv / XDG cache
+  #     - ~/Library/Caches    # macOS pip & friends
+  #     - ~/.npm
 
 # Irreversible-damage floor. Always on, no approval prompt, unaffected by
 # permissions.mode: writes to system dirs (/System, /usr, /etc, /opt/homebrew,

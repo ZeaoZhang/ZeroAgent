@@ -542,11 +542,15 @@ class ZeroAgent:
                 new_tool_language = new_config.resolved_tool_language_for_backend(
                     target_name,
                 )
-                # code_run 的沙箱开关由 registry 构建时捕获的 config 决定，
-                # 因此 sandbox 变更必须重建 registry 才能生效
+                # code_run 的沙箱开关与附加可写根都由 registry 构建时捕获的
+                # config 决定（handler 是闭包，不读 self.config）。因此这两者
+                # 任一变更都必须重建 registry，否则改了 extensions.write_roots
+                # 也只在下次重启才生效。
                 sandbox_changed = (
                     getattr(old_config, "sandbox_mode", None)
                     != getattr(new_config, "sandbox_mode", None)
+                    or list(getattr(old_config, "extra_write_roots", None) or [])
+                    != list(getattr(new_config, "extra_write_roots", None) or [])
                 )
                 if old_tool_language != new_tool_language or sandbox_changed:
                     new_registry = ToolRegistry.with_builtins(

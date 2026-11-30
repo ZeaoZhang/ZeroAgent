@@ -182,28 +182,283 @@ def test_fetch_returns_json_and_blocks_private_by_default(
         utility._fetch({"url": "http://127.0.0.1:8080/api"}, config)
 
 
-def test_web_search_parses_duckduckgo_html(tmp_path: Path, monkeypatch) -> None:
+def test_web_search_uses_keyless_backend(tmp_path: Path, monkeypatch) -> None:
+    """Without a Brave key the keyless chain is used and results are deduped."""
     config = _config(tmp_path)
     monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
 
+    def fake_anysearch(query, limit, timeout):
+        return [
+            {"title": "Title A", "url": "https://example.com/a", "snippet": "Snippet A"},
+            # same URL, different anchor -> dropped as a duplicate
+            {"title": "Dup A", "url": "https://example.com/a#x", "snippet": "dup"},
+            {"title": "Title B", "url": "https://other.org/b", "snippet": "Snippet B"},
+        ]
+
+    monkeypatch.setattr(utility, "_search_anysearch", fake_anysearch)
+
+    result = utility._web_search({"query": "test", "limit": 5}, config)
+
+    assert result["status"] == "success"
+    assert result["provider"] == "anysearch"
+    assert result["results"] == [
+        {"title": "Title A", "url": "https://example.com/a", "snippet": "Snippet A"},
+        {"title": "Title B", "url": "https://other.org/b", "snippet": "Snippet B"},
+    ]
+
+
+def test_web_search_falls_back_and_reports_failure(tmp_path: Path, monkeypatch) -> None:
+    """Every keyless backend failing must surface an error, never a fake success."""
+    config = _config(tmp_path)
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+    def boom(query, limit, timeout):
+        raise RuntimeError("backend down")
+
+    monkeypatch.setattr(utility, "_search_anysearch", boom)
+    monkeypatch.setattr(utility, "_search_exa_mcp", boom)
+
+    result = utility._web_search({"query": "test", "limit": 3}, config)
+
+    assert result["status"] == "error"
+    assert "backend down" in result["msg"]
+
+
+def test_web_search_prefers_brave_when_key_present(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "secret")
+
+    monkeypatch.setattr(
+        utility, "_search_brave",
+        lambda query, limit, timeout, key: [
+            {"title": "Brave hit", "url": "https://brave.example/x", "snippet": "b"},
+        ],
+    )
+    monkeypatch.setattr(
+        utility, "_search_anysearch",
+        lambda *a: pytest.fail("keyless chain must not run when Brave is configured"),
+    )
+
+    result = utility._web_search({"query": "test", "limit": 3}, config)
+
+    assert result["status"] == "success"
+    assert result["provider"] == "brave"
+
+
+def test_fetch_decodes_utf8_without_charset(tmp_path: Path, monkeypatch) -> None:
+    """A text/* body with no charset must not be decoded as latin-1."""
+    config = _config(tmp_path)
+
     class FakeResponse:
-        text = (
-            '<a class="result__a" href="https://example.com/a">Title A</a>'
-            '<a class="result__snippet">Snippet A</a>'
-            '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fb">'
-            'Title B</a><a class="result__snippet">Snippet B</a>'
-        )
+        status_code = 200
+        headers = {"content-type": "text/plain"}
+        content = "中文字符".encode("utf-8")
+
+    monkeypatch.setattr(
+        utility.requests, "request", lambda *a, **kw: FakeResponse(),
+    )
+
+    result = utility._fetch({"url": "https://example.com/x", "allow_private": True}, config)
+
+    assert result["status"] == "success"
+    assert result["text"] == "中文字符"
+
+
+def test_fetch_revalidates_redirect_targets(tmp_path: Path, monkeypatch) -> None:
+    """A public URL redirecting to loopback must be refused hop by hop."""
+    config = _config(tmp_path)
+
+    class FakeResponse:
+        status_code = 302
+        headers = {"location": "http://127.0.0.1:8080/secret"}
+        content = b""
+
+    monkeypatch.setattr(
+        utility.requests, "request", lambda *a, **kw: FakeResponse(),
+    )
+
+    with pytest.raises(ValueError, match="private/loopback"):
+        utility._fetch({"url": "https://example.com/start"}, config)
+
+
+def test_fetch_saves_full_body_when_truncated_for_text(tmp_path: Path, monkeypatch) -> None:
+    """save_to_file must contain every byte even when max_bytes caps the text."""
+    config = _config(tmp_path)
+    body = b"x" * 5000
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "application/octet-stream"}
+        content = body
+
+    monkeypatch.setattr(
+        utility.requests, "request", lambda *a, **kw: FakeResponse(),
+    )
+
+    result = utility._fetch(
+        {
+            "url": "https://example.com/big",
+            "max_bytes": 1024,
+            "save_to_file": "out.bin",
+        },
+        config,
+    )
+
+    assert result["status"] == "success"
+    assert result["truncated"] is True
+    assert result["saved"]["bytes"] == len(body)
+    saved = Path(config.workspace_dir) / "out.bin"
+    assert saved.stat().st_size == len(body)
+
+
+def test_fetch_drops_credentials_on_cross_origin_redirect(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """A redirect to another host must not carry the tool's credentials."""
+    config = _config(tmp_path)
+    calls = []
+
+    class Redirect:
+        status_code = 302
+        headers = {"location": "https://1.1.1.1/final"}
+        content = b""
+
+    class Ok:
+        status_code = 200
+        headers = {"content-type": "text/plain"}
+        content = b"ok"
+
+    def fake_request(method, url, **kwargs):
+        calls.append((url, dict(kwargs.get("headers") or {})))
+        return Redirect() if url.endswith("/start") else Ok()
+
+    monkeypatch.setattr(utility.requests, "request", fake_request)
+
+    result = utility._fetch(
+        {
+            "url": "https://93.184.216.34/start",
+            "headers": {
+                "Authorization": "Bearer SECRET",
+                "Cookie": "sid=1",
+                "X-Trace": "keep-me",
+            },
+        },
+        config,
+    )
+
+    assert result["status"] == "success"
+    assert result["url"] == "https://1.1.1.1/final"
+    assert calls[0][1]["Authorization"] == "Bearer SECRET"
+    assert calls[1][1] == {"X-Trace": "keep-me"}
+
+
+def test_fetch_keeps_credentials_on_same_origin_redirect(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    calls = []
+
+    class Redirect:
+        status_code = 302
+        headers = {"location": "/final"}
+        content = b""
+
+    class Ok:
+        status_code = 200
+        headers = {"content-type": "text/plain"}
+        content = b"ok"
+
+    def fake_request(method, url, **kwargs):
+        calls.append((url, dict(kwargs.get("headers") or {})))
+        return Redirect() if url.endswith("/start") else Ok()
+
+    monkeypatch.setattr(utility.requests, "request", fake_request)
+
+    result = utility._fetch(
+        {
+            "url": "https://93.184.216.34/start",
+            "headers": {"Authorization": "Bearer SECRET"},
+        },
+        config,
+    )
+
+    assert result["status"] == "success"
+    assert calls[1][1]["Authorization"] == "Bearer SECRET"
+
+
+def test_fetch_stops_after_redirect_limit(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    calls = []
+
+    class Looping:
+        status_code = 302
+        headers = {"location": "https://93.184.216.34/loop"}
+        content = b""
+
+    def fake_request(method, url, **kwargs):
+        calls.append(url)
+        return Looping()
+
+    monkeypatch.setattr(utility.requests, "request", fake_request)
+
+    result = utility._fetch({"url": "https://93.184.216.34/loop"}, config)
+
+    assert result["status"] == "error"
+    assert "redirects" in result["msg"]
+    assert len(calls) == utility._MAX_REDIRECTS + 1
+
+
+def test_fetch_refuses_oversized_save(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """save_to_file writes the full body, so it needs a hard ceiling."""
+    config = _config(tmp_path)
+    monkeypatch.setattr(utility, "_MAX_SAVE_BYTES", 2048)
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "application/octet-stream"}
+        content = b"x" * 4096
+
+    monkeypatch.setattr(
+        utility.requests, "request", lambda *a, **kw: FakeResponse(),
+    )
+
+    result = utility._fetch(
+        {"url": "https://93.184.216.34/big", "save_to_file": "big.bin"},
+        config,
+    )
+
+    assert result["status"] == "error"
+    assert "save limit" in result["msg"]
+    assert not (Path(config.workspace_dir) / "big.bin").exists()
+
+
+def test_exa_mcp_parses_multiline_sse_payload(monkeypatch) -> None:
+    """Exa sends one data frame with raw newlines and no charset."""
+    body = (
+        'event: message\n'
+        'data: {"result":{"content":[{"type":"text","text":"Title: 上海天气\n'
+        'URL: https://example.com/weather\n'
+        'Highlights:\n晴，12℃"}]},"jsonrpc":"2.0"}\n'
+    )
+
+    class FakeResponse:
+        content = body.encode("utf-8")
 
         def raise_for_status(self):
             return None
 
-    monkeypatch.setattr(utility.requests, "get", lambda *args, **kwargs: FakeResponse())
+    monkeypatch.setattr(
+        utility.requests, "post", lambda *args, **kwargs: FakeResponse(),
+    )
 
-    result = utility._web_search({"query": "test", "limit": 2}, config)
+    results = utility._search_exa_mcp("上海", 3, 5)
 
-    assert result["status"] == "success"
-    assert result["provider"] == "duckduckgo"
-    assert result["results"] == [
-        {"title": "Title A", "url": "https://example.com/a", "snippet": "Snippet A"},
-        {"title": "Title B", "url": "https://example.com/b", "snippet": "Snippet B"},
-    ]
+    assert results == [{
+        "title": "上海天气",
+        "url": "https://example.com/weather",
+        "snippet": "晴，12℃",
+    }]

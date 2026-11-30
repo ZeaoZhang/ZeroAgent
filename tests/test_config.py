@@ -1,5 +1,7 @@
 """Tests for core/config.py — YAML config parsing and runtime effects."""
 
+import os
+
 from zero_agent.core.config import (
     AgentConfig,
     LLMBackendConfig,
@@ -518,3 +520,29 @@ def test_permission_mode_reads_env(monkeypatch) -> None:
     assert config.permission_mode == "ask"
     assert config.extensions_hot_reload is False
     assert config.extensions_core_restart is False
+
+
+def test_write_roots_expand_home_and_resolve_against_config_dir(tmp_path) -> None:
+    """The sandbox silently drops relative roots, so both forms must be absolute."""
+    config = _write_workflow_config(
+        tmp_path,
+        """
+extensions:
+  write_roots:
+    - ~/.zeroagent
+    - relative/cache
+""",
+    )
+
+    home_root, relative_root = config.extra_write_roots
+
+    assert home_root == os.path.expanduser("~/.zeroagent")
+    assert os.path.isabs(home_root)
+    assert relative_root == str(tmp_path / "relative" / "cache")
+    assert os.path.isabs(relative_root)
+
+
+def test_write_roots_default_to_empty_list(tmp_path) -> None:
+    config = _write_workflow_config(tmp_path, "")
+
+    assert config.extra_write_roots == []

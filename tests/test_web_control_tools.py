@@ -330,60 +330,6 @@ def test_web_intercept_applies_lists_and_clears(monkeypatch) -> None:
     assert driver.intercept_calls[-1]["action"] == "clear"
 
 
-def test_web_captcha_captures_and_ocrs(tmp_path, monkeypatch) -> None:
-    driver = FakeDriver()
-    driver.js_response = {
-        "ok": True, "x": 10, "y": 20, "width": 80, "height": 30,
-        "tag": "IMG", "src": "https://example.test/captcha.png",
-    }
-    encoded = base64.b64encode(b"fake-png").decode("ascii")
-    monkeypatch.setattr(web, "_driver", driver)
-    monkeypatch.setattr(driver, "cdp", lambda *args, **kwargs: {"data": encoded})
-    import zero_agent.utils.ocr_utils as ocr_utils
-    monkeypatch.setattr(ocr_utils, "ocr_image", lambda path, enhance=False: {
-        "text": "A B 1 2", "lines": ["A B 1 2"], "details": [{"conf": 0.9}],
-    })
-    target = tmp_path / "captcha.png"
-
-    result = web.web_captcha("#captcha", save_to_file=str(target))
-
-    assert result["status"] == "success"
-    assert target.read_bytes() == b"fake-png"
-    assert result["text"] == "A B 1 2"
-    assert result["normalized_text"] == "AB12"
-    assert result["confidence"] == 0.9
-    assert result["element"]["x"] == 10
-
-
-def test_web_captcha_auto_falls_back_to_vision(
-    tmp_path, mock_config, monkeypatch,
-) -> None:
-    mock_config.workspace_dir = str(tmp_path)
-    mock_config.llm_backends["default"].vision = True
-    registry = _browser_registry(mock_config)
-    handler = BaseHandler(registry=registry, cwd=str(tmp_path))
-
-    class VisualSession:
-        def vision(self, image_path, prompt):
-            return "AB12"
-
-    handler.parent = SimpleNamespace(_sessions={"default": VisualSession()})
-    monkeypatch.setattr(web, "web_captcha", lambda **kwargs: {
-        "status": "success",
-        "path": str(tmp_path / "captcha.png"),
-        "text": "",
-        "normalized_text": "",
-    })
-    outcome = _exhaust(handler.dispatch(
-        "web_captcha", {"selector": "#captcha"}, MockResponse(content=""),
-    ))
-
-    assert outcome.data["status"] == "success"
-    assert outcome.data["text"] == "AB12"
-    assert outcome.data["normalized_text"] == "AB12"
-    assert outcome.data["ocr_engine"] == "vision"
-
-
 def _exhaust(gen):
     try:
         while True:

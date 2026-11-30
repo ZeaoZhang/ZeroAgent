@@ -6,7 +6,7 @@ file tools and the optional browser bundle:
 - find:   glob + content search across a workspace tree
 - read_doc: extract text from PDF/Office/CSV/HTML/text documents
 - fetch:  HTTP request with size/timeout/private-network guards
-- web_search: DuckDuckGo fallback or Brave Search API when configured
+- web_search: keyless multi-engine search (AnySearch, Exa) with optional Brave API key
 """
 
 from __future__ import annotations
@@ -20,9 +20,10 @@ import os
 import re
 import socket
 import sys
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -314,14 +315,42 @@ def _guard_url(url: str, allow_private: bool) -> None:
             )
 
 
-def _decode_text(content: bytes, response: requests.Response) -> str:
-    encoding = getattr(response, "encoding", None) or "utf-8"
-    return content.decode(encoding, errors="replace")
+def _decode_text(content: bytes, content_type: str) -> str:
+    """Decode a body without trusting ambiguous transport defaults.
+
+    requests falls back to ISO-8859-1 for text/* that carries no charset,
+    which mangles UTF-8 and GBK pages, so try the declared charset first and
+    then the two encodings that actually cover Chinese sites.
+    """
+    candidates: List[str] = []
+    match = re.search(r"charset=[\"']?([\w-]+)", content_type or "", re.I)
+    if match:
+        candidates.append(match.group(1))
+    candidates.extend(["utf-8", "gb18030"])
+    for encoding in candidates:
+        try:
+            return content.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return content.decode("utf-8", errors="replace")
+
+
+_REDIRECT_CODES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 5
+_MAX_SAVE_BYTES = 64 * 1024 * 1024
+_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}
+
+
+def _origin(url: str) -> tuple[str, str]:
+    """Scheme and host, used to detect a redirect that leaves the origin."""
+    parsed = urlparse(url)
+    return (parsed.scheme.lower(), parsed.netloc.lower())
 
 
 def _fetch(args: Dict[str, Any], config: AgentConfig) -> dict:
     url = str(args.get("url") or "").strip()
-    _guard_url(url, bool(args.get("allow_private", False)))
+    allow_private = bool(args.get("allow_private", False))
+    _guard_url(url, allow_private)
     method = str(args.get("method") or "GET").upper()
     headers = args.get("headers") or {}
     if not isinstance(headers, dict):
@@ -332,18 +361,52 @@ def _fetch(args: Dict[str, Any], config: AgentConfig) -> dict:
         return {"status": "error", "msg": "body and json are mutually exclusive"}
     timeout = _clamp(args.get("timeout_seconds"), 20, 1, 120)
     max_bytes = _clamp(args.get("max_bytes"), 1_000_000, 1024, 10_000_000)
+    text_limit = _clamp(args.get("text_limit"), 100_000, 1000, 1_000_000)
     save_to_file = args.get("save_to_file")
     if save_to_file:
         save_to_file = resolve_file_path(str(save_to_file), config)
-    response = requests.request(
-        method, url, headers=headers,
-        data=body if body is not None else None,
-        json=json_payload if json_payload is not None else None,
-        timeout=timeout, allow_redirects=True,
-    )
+
+    # Redirects are followed by hand so every hop passes the SSRF guard;
+    # requests' allow_redirects=True would happily land on a private address.
+    current_url = url
+    response = None
+    for _hop in range(_MAX_REDIRECTS + 1):
+        response = requests.request(
+            method, current_url, headers=headers,
+            data=body if body is not None else None,
+            json=json_payload if json_payload is not None else None,
+            timeout=timeout, allow_redirects=False,
+        )
+        location = (
+            response.headers.get("location")
+            if response.status_code in _REDIRECT_CODES else None
+        )
+        if not location:
+            break
+        next_url = urljoin(current_url, location)
+        if _origin(next_url) != _origin(current_url):
+            # requests strips Authorization when a redirect changes host; this
+            # hand-rolled loop must do the same, or a public URL could bounce
+            # the tool to an attacker host and collect its bearer token.
+            headers = {
+                key: value
+                for key, value in headers.items()
+                if str(key).lower() not in _CREDENTIAL_HEADERS
+            }
+        current_url = next_url
+        _guard_url(current_url, allow_private)
+        if response.status_code == 303 or (
+            response.status_code in {301, 302} and method == "POST"
+        ):
+            method, body, json_payload = "GET", None, None
+    else:
+        return {
+            "status": "error",
+            "msg": f"stopped after {_MAX_REDIRECTS} redirects (last: {current_url})",
+        }
+
     raw = response.content or b""
     truncated = len(raw) > max_bytes
-    payload = raw[:max_bytes]
     if truncated and not save_to_file:
         return {
             "status": "error",
@@ -353,20 +416,34 @@ def _fetch(args: Dict[str, Any], config: AgentConfig) -> dict:
     content_type = response.headers.get("content-type", "")
     saved = None
     if save_to_file:
+        if len(raw) > _MAX_SAVE_BYTES:
+            return {
+                "status": "error",
+                "msg": (
+                    f"response is {len(raw)} bytes, exceeds the "
+                    f"{_MAX_SAVE_BYTES}-byte save limit"
+                ),
+                "status_code": response.status_code,
+            }
         os.makedirs(os.path.dirname(str(save_to_file)) or ".", exist_ok=True)
+        # A saved file is meant to be complete, so it is never capped.
         with open(str(save_to_file), "wb") as handle:
-            handle.write(payload)
-        saved = {"path": os.path.abspath(str(save_to_file)), "bytes": len(payload)}
+            handle.write(raw)
+        saved = {"path": os.path.abspath(str(save_to_file)), "bytes": len(raw)}
+    payload = raw[:max_bytes]
     result: dict = {
-        "status": "success", "url": url, "status_code": response.status_code,
-        "content_type": content_type, "bytes": len(payload),
+        "status": "success", "url": current_url, "status_code": response.status_code,
+        "content_type": content_type, "bytes": len(raw),
         "truncated": truncated, "saved": saved,
     }
     is_text = content_type.startswith("text/") or any(
         marker in content_type for marker in ("json", "xml", "javascript", "x-www-form-urlencoded")
     )
     if is_text:
-        text = _decode_text(payload, response)
+        text = _decode_text(payload, content_type)
+        if len(text) > text_limit:
+            text = text[:text_limit]
+            result["text_truncated"] = True
         result["text"] = text
         if "json" in content_type:
             try:
@@ -378,69 +455,175 @@ def _fetch(args: Dict[str, Any], config: AgentConfig) -> dict:
     return result
 
 
-class _DDGParser(HTMLParser):
-    """Parse result titles/snippets from DuckDuckGo's HTML endpoint."""
+_BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+_ANYSEARCH_URL = "https://api.anysearch.com/v1/search"
+_EXA_MCP_URL = "https://mcp.exa.ai/mcp"
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.results: List[dict] = []
-        self._current: Optional[dict] = None
-        self._capture: Optional[str] = None
-        self._text: List[str] = []
-
-    def _finish(self) -> None:
-        if self._current is not None:
-            self.results.append(self._current)
-            self._current = None
-
-    def handle_starttag(self, tag: str, attrs: List[tuple]) -> None:
-        if tag != "a":
-            return
-        attributes = dict(attrs)
-        classes = str(attributes.get("class") or "")
-        if "result__a" in classes:
-            self._finish()
-            self._current = {
-                "title": "", "url": attributes.get("href") or "", "snippet": "",
-            }
-            self._capture = "title"
-            self._text = []
-        elif "result__snippet" in classes and self._current is not None:
-            self._capture = "snippet"
-            self._text = []
-
-    def handle_data(self, data: str) -> None:
-        if self._capture and self._current is not None:
-            self._text.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if not self._capture or self._current is None:
-            return
-        if tag not in {"a", "div", "span", "p"}:
-            return
-        text = " ".join("".join(self._text).split())
-        if self._capture == "title":
-            self._current["title"] = text
-        else:
-            self._current["snippet"] = (
-                self._current.get("snippet", "") + " " + text
-            ).strip()
-        self._capture = None
-        self._text = []
-
-    def close(self) -> None:
-        super().close()
-        self._finish()
+_TWO_PART_SUFFIXES = {
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk",
+    "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
+    "co.jp", "or.jp", "ne.jp", "co.uk", "org.uk", "ac.uk",
+}
 
 
-def _unwrap_ddg(href: str) -> str:
-    if href.startswith("//"):
-        href = "https:" + href
-    parsed = urlparse(href)
-    target = parse_qs(parsed.query).get("uddg")
-    if target:
-        return target[0]
-    return href
+def _plain_text(value: Any, limit: int = 400) -> str:
+    """Strip markup and collapse whitespace in a search title or snippet."""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", str(value or ""))
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return _safe_text(unescape(text), limit)
+
+
+def _json_objects(text: str) -> List[dict]:
+    """Extract JSON objects from a body that may wrap them in SSE framing.
+
+    Exa answers with one ``data:`` frame whose JSON spans physical lines and
+    keeps raw newlines inside strings, so a per-line ``json.loads`` never
+    parses. Scanning with a lenient decoder handles both plain JSON and that
+    framing without guessing where a frame ends.
+    """
+    decoder = json.JSONDecoder(strict=False)
+    objects: List[dict] = []
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start < 0:
+            return objects
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            index = start + 1
+            continue
+        if isinstance(value, dict):
+            objects.append(value)
+        index = end
+
+
+def _search_domain(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_PART_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _dedupe_results(items: List[dict], limit: int, per_domain: int = 2) -> List[dict]:
+    """Drop repeated URLs and keep one site from filling the whole result set."""
+    seen: set = set()
+    per: Dict[str, int] = {}
+    out: List[dict] = []
+    for item in items:
+        url = str(item.get("url") or "")
+        title = str(item.get("title") or "")
+        if not url.startswith(("http://", "https://")) or not title:
+            continue
+        key = url.split("#")[0].rstrip("/")
+        if key in seen:
+            continue
+        domain = _search_domain(url)
+        if per.get(domain, 0) >= per_domain:
+            continue
+        seen.add(key)
+        per[domain] = per.get(domain, 0) + 1
+        out.append({"title": title, "url": url, "snippet": item.get("snippet", "")})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_brave(query: str, limit: int, timeout: int, key: str) -> List[dict]:
+    response = requests.get(
+        _BRAVE_SEARCH_URL,
+        params={"q": query, "count": limit},
+        headers={"Accept": "application/json", "X-Subscription-Token": key},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    return [
+        {
+            "title": _plain_text(item.get("title"), 200),
+            "url": str(item.get("url") or ""),
+            "snippet": _plain_text(item.get("description")),
+        }
+        for item in ((payload.get("web") or {}).get("results") or [])[:limit]
+    ]
+
+
+def _search_anysearch(query: str, limit: int, timeout: int) -> List[dict]:
+    """AnySearch: keyless JSON API with the best Chinese recall of the free options."""
+    response = requests.post(
+        _ANYSEARCH_URL,
+        json={"query": query, "max_results": max(limit, 5)},
+        headers={"Accept": "application/json, text/event-stream"},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("code") not in (0, None):
+        raise RuntimeError(f"anysearch returned code {payload.get('code')}")
+    rows = ((payload.get("data") or {}).get("results")) or []
+    return [
+        {
+            "title": _plain_text(row.get("title"), 200),
+            "url": str(row.get("url") or ""),
+            "snippet": _plain_text(row.get("snippet") or row.get("content")),
+        }
+        for row in rows[:limit]
+    ]
+
+
+def _search_exa_mcp(query: str, limit: int, timeout: int) -> List[dict]:
+    """Exa's public MCP endpoint; anonymous use returns highlight text."""
+    response = requests.post(
+        _EXA_MCP_URL,
+        json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": {"query": query, "numResults": max(limit, 5)},
+            },
+        },
+        headers={"Accept": "application/json, text/event-stream"},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    # The event-stream content type carries no charset, so ``response.text``
+    # falls back to ISO-8859-1 and mangles every non-ASCII title/snippet.
+    text = response.content.decode("utf-8", "replace")
+    blocks: List[str] = []
+    for envelope in _json_objects(text):
+        error = envelope.get("error")
+        if isinstance(error, dict) and error:
+            raise RuntimeError(
+                str(error.get("message") or "exa_mcp returned an error")
+            )
+        result = envelope.get("result")
+        if not isinstance(result, dict):
+            continue
+        if result.get("isError"):
+            raise RuntimeError("exa_mcp reported a tool error")
+        for block in result.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                blocks.append(str(block.get("text") or ""))
+    if not blocks:
+        raise RuntimeError("exa_mcp returned no content")
+    results: List[dict] = []
+    # Records look like: Title: ... / URL: ... / Published: ... / Highlights: ...
+    for chunk in re.split(r"\n(?=Title:)", "\n".join(blocks)):
+        title = re.search(r"Title:\s*(.+)", chunk)
+        url = re.search(r"URL:\s*(https?://\S+)", chunk)
+        if not (title and url):
+            continue
+        highlights = re.search(r"Highlights:\s*(.*)", chunk, re.S)
+        results.append({
+            "title": _plain_text(title.group(1), 200),
+            "url": url.group(1).strip(),
+            "snippet": _plain_text(highlights.group(1) if highlights else ""),
+        })
+    return results
 
 
 def _web_search(args: Dict[str, Any], config: AgentConfig) -> dict:
@@ -450,57 +633,32 @@ def _web_search(args: Dict[str, Any], config: AgentConfig) -> dict:
     limit = _clamp(args.get("limit"), 5, 1, 20)
     timeout = _clamp(args.get("timeout_seconds"), 15, 1, 60)
     brave_key = os.environ.get("BRAVE_SEARCH_API_KEY", "").strip()
-    if brave_key:
-        response = requests.get(
-            "https://api.search.brave.com/res/v1/web/search",
-            params={"q": query, "count": limit},
-            headers={
-                "Accept": "application/json",
-                "X-Subscription-Token": brave_key,
-            },
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        results = []
-        for item in (payload.get("web", {}) or {}).get("results", [])[:limit]:
-            results.append({
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-                "snippet": item.get("description", ""),
-            })
-        return {"status": "success", "query": query, "provider": "brave", "results": results}
 
-    response = requests.get(
-        "https://html.duckduckgo.com/html/",
-        params={"q": query},
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
-            ),
-        },
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    parser = _DDGParser()
-    parser.feed(response.text)
-    parser.close()
-    results = []
-    for item in parser.results:
-        url = _unwrap_ddg(item.get("url", ""))
-        if not url.startswith(("http://", "https://")):
+    chain: List[tuple] = []
+    if brave_key:
+        chain.append(("brave", lambda: _search_brave(query, limit, timeout, brave_key)))
+    chain.append(("anysearch", lambda: _search_anysearch(query, limit, timeout)))
+    chain.append(("exa_mcp", lambda: _search_exa_mcp(query, limit, timeout)))
+
+    attempts: List[str] = []
+    for provider, run in chain:
+        try:
+            results = _dedupe_results(run(), limit)
+        except Exception as exc:  # noqa: BLE001 - surfaced per provider below
+            attempts.append(f"{provider}: {format_error(exc)}")
             continue
-        results.append({
-            "title": _safe_text(item.get("title"), 200),
-            "url": url,
-            "snippet": _safe_text(item.get("snippet"), 400),
-        })
-        if len(results) >= limit:
-            break
-    if not results:
-        return {"status": "error", "msg": "no search results parsed", "provider": "duckduckgo"}
-    return {"status": "success", "query": query, "provider": "duckduckgo", "results": results}
+        if results:
+            return {
+                "status": "success", "query": query,
+                "provider": provider, "results": results,
+            }
+        attempts.append(f"{provider}: no usable results")
+    return {
+        "status": "error",
+        "msg": "all search providers failed: " + "; ".join(attempts),
+        "query": query,
+        "attempts": attempts,
+    }
 
 
 def _handler_for(name: str, fn: Any):
@@ -588,6 +746,7 @@ def register_utility_tools(registry: ToolRegistry, config: AgentConfig) -> None:
                 "json": {"type": "object", "description": _t("JSON 请求体", "JSON request body", lang)},
                 "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 120, "default": 20},
                 "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 10000000, "default": 1000000},
+                "text_limit": {"type": "integer", "minimum": 1000, "maximum": 1000000, "default": 100000},
                 "save_to_file": {"type": "string", "description": _t("保存响应体到文件", "Save response body to a file", lang)},
                 "allow_private": {"type": "boolean", "description": _t("允许访问私网/回环地址", "Allow private/loopback addresses", lang)},
             },
@@ -604,10 +763,12 @@ def register_utility_tools(registry: ToolRegistry, config: AgentConfig) -> None:
     registry.register(ToolDefinition(
         name="web_search",
         description=_t(
-            "搜索网页。默认使用 DuckDuckGo HTML；配置 BRAVE_SEARCH_API_KEY 后使用 Brave Search API。"
+            "搜索网页。免 key 通道优先（AnySearch，失败自动回退 Exa MCP），"
+            "配置 BRAVE_SEARCH_API_KEY 后使用 Brave Search API。"
             "返回标题、URL 和摘要，不抓取页面正文。",
-            "Search the web. Uses DuckDuckGo HTML by default, or the Brave Search API when "
-            "BRAVE_SEARCH_API_KEY is set. Returns titles, URLs and snippets; it does not fetch pages.",
+            "Search the web via keyless backends (AnySearch, falling back to Exa MCP), or the "
+            "Brave Search API when BRAVE_SEARCH_API_KEY is set. Returns titles, URLs and "
+            "snippets; it does not fetch pages.",
             lang,
         ),
         parameters={

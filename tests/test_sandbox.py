@@ -258,6 +258,37 @@ class TestMacosIsolation:
             shutil.rmtree(work, ignore_errors=True)
 
 
+def test_successful_sandbox_does_not_emit_user_banner(monkeypatch) -> None:
+    work = tempfile.mkdtemp()
+    monkeypatch.setattr(
+        sandbox,
+        "wrap_command",
+        lambda cmd, root, mode, extra=(): (cmd, True, ""),
+    )
+    try:
+        chunks = []
+        gen = code_run(
+            "print('quiet-sandbox')",
+            code_type="python",
+            cwd=work,
+            sandbox_mode="macos",
+            sandbox_root=work,
+            timeout=30,
+        )
+        while True:
+            try:
+                chunks.append(next(gen))
+            except StopIteration as stop:
+                result = stop.value
+                break
+
+        assert result["status"] == "success"
+        assert "quiet-sandbox" in result["stdout"]
+        assert "Sandbox" not in "".join(chunks)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 class TestExplicitSandboxFailClosed:
     """显式 macos/linux 不可用时必须拒绝执行，auto 才允许降级."""
 
