@@ -432,7 +432,7 @@ fork 炸弹、workspace 之外的递归删除都被拒；沙箱生效时不做�
 - 显式写 `macos` / `linux` 时，该平台沙箱不可用即**拒绝执行**（不静默裸跑）；
   需要无隔离执行必须显式写 `off`。
 
-**策略层的判定口径与已知漏洞**（`extensions/builtin/shell_policy.py`）：
+**策略层的判定口径与已知漏洞**（`core/policy/shell_policy.py`）：
 
 - 判定的是「将要执行的那份代码」：`script` / `script_path` 参数，
   以及参数为空时 `code_run` 会退而执行的**回复围栏代码块**。两者都不存在时
@@ -549,7 +549,7 @@ extensions:
 
 ### 阶段 4（可选）：隔离（✅ 已实现，best-effort）
 
-- 新增 `extensions/sandbox.py`：把 `code_run` 的 argv 包进平台沙箱。
+- 新增 `core/policy/sandbox.py`：把 `code_run` 的 argv 包进平台沙箱。
 - **写入根固定为 workspace**，不读取工具参数里的 `cwd` —— 否则模型传一个
   `cwd="/"` 就能把隔离变成 `(subpath "/")`，等于关掉沙箱。
 - 进入 profile 的路径先做校验：必须是绝对路径、不含引号与换行，否则降级。
@@ -584,7 +584,7 @@ extensions:
 | `README.md` | 特性列表增加“插件 / skill / MCP 扩展”；项目结构注释补 `extensions/`；文档索引加入本文 | 阶段 2 完成时 |
 | 本文 | 状态从“设计稿，未实现”改为“已实现（阶段 N）”，未落地部分保持标注 | 每个阶段完成时 |
 | `README.md` / `CONTRIBUTING.md` | 删除已移除的 `core/hooks.py` 相关描述 | 已同步 |
-| `docs/architecture.md` | 目录树补充 `extensions/sandbox.py` 与 `builtin/{path_policy,shell_policy}.py` | 已同步 |
+| `docs/architecture.md` | 目录树补充 `core/policy/{sandbox,shell_policy}.py` 与 `builtin/path_policy.py` | 已同步 |
 
 `pyproject.toml` 这一项最容易漏且后果隐蔽：editable 安装在开发机上能跑，但构建 sdist 或正式安装时新模块不会被打包，用户安装后 import 失败。验收时应以“从零安装后能 import”为准，而不是只看本地能跑。
 

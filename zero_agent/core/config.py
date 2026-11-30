@@ -657,7 +657,7 @@ def _parse_permission_mode(value: object) -> str:
 def _parse_sandbox_mode(value: object) -> str:
     """解析 ``extensions.sandbox``.
 
-    合法值交由 ``extensions.sandbox.resolve_mode`` 统一归一；这里只负责把
+    合法值交由 ``core.policy.sandbox.resolve_mode`` 统一归一；这里只负责把
     YAML 里写成布尔/数字的误配置变成可读的空值，避免 ``True`` 变成 ``"true"``
     后悄悄落回 ``off`` 而无任何提示。
 

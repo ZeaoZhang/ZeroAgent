@@ -39,7 +39,7 @@ def _sandbox_active(
     """Return True when the sandbox really wraps commands for this machine."""
 
     try:
-        from zero_agent.extensions.sandbox import will_apply
+        from zero_agent.core.policy.sandbox import will_apply
 
         return will_apply(root, mode, extra_roots)
     except Exception:  # noqa: BLE001 - 探测失败按不可用处理（走静态兜底）
@@ -172,7 +172,7 @@ def code_run(
     requested_mode = sandbox_mode
     if sandbox_mode and sandbox_mode != "off":
         try:
-            from zero_agent.extensions.sandbox import wrap_command
+            from zero_agent.core.policy.sandbox import wrap_command
 
             # 写入根必须是 workspace，而不是模型可指定的 cwd
             cmd, sandbox_applied, sandbox_reason = wrap_command(
@@ -186,7 +186,7 @@ def code_run(
             yield f"[Sandbox] 包装失败: {sandbox_exc}\n"
 
     if sandbox_applied:
-        from zero_agent.extensions.sandbox import writable_roots
+        from zero_agent.core.policy.sandbox import writable_roots
 
         roots = writable_roots(sandbox_root or cwd, sandbox_extra_roots or ())
         # Sandbox success is an implementation detail. Emitting a banner on
@@ -436,7 +436,7 @@ def _make_code_run_handler(config: AgentConfig):
             )
 
         try:
-            from zero_agent.extensions.sandbox import resolve_mode
+            from zero_agent.core.policy.sandbox import resolve_mode
 
             sandbox_mode = resolve_mode(config)
         except Exception:  # noqa: BLE001 - 沙箱模块不可用不应影响执行

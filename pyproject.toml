@@ -71,6 +71,7 @@ packages = [
     "zero_agent.bots",
     "zero_agent.bots.shared",
     "zero_agent.core",
+    "zero_agent.core.policy",
     "zero_agent.llm",
     "zero_agent.tools",
     "zero_agent.tools.builtin",

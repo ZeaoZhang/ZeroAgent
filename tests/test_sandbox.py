@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from zero_agent.extensions import sandbox
+from zero_agent.core.policy import sandbox
 from zero_agent.tools.builtin.code import code_run
 
 

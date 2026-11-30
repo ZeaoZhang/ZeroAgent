@@ -1468,8 +1468,9 @@ class ZeroAgent:
         回调——危险 shell、effects 声明缺失、插件 veto、门控异常都不再生效；
         ``ask`` 才启用审批三态与 fail-closed。
 
-        与模式无关的两层仍然生效：``extensions.sandbox``（``code_run`` 的进程
-        沙箱）与 :mod:`zero_agent.core.safety`（写入系统目录、凭据、用户重要数据
+        与模式无关的两层仍然生效：``extensions.sandbox`` 配置驱动的进程沙箱
+        （:mod:`zero_agent.core.policy.sandbox`）与 :mod:`zero_agent.core.safety`
+        （写入系统目录、凭据、用户重要数据
         与 ``.git`` 的硬拒绝）。仓库源码与 workspace 可写，自我升级不受影响。
 
         安全类扩展或运行时本身安装失败时抛 :class:`ExtensionBootstrapError`，

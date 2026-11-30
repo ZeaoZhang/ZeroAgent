@@ -16,6 +16,10 @@ core/agent.py           ←── ZeroAgent: 组装所有组件
         ├── core/hot_restart.py←── 核心代码签名、重启前校验、exec
         ├── core/exceptions.py ←── ZeroAgentError 层次
         │
+        ├── core/policy/       ←── 策略层（非扩展，内核与门控共用）
+        │   ├── sandbox.py     ←── code_run 的可选进程沙箱（sandbox-exec / bwrap）
+        │   └── shell_policy.py←── shell 片段静态判定（危险模式 / 删除作用域）
+        │
         ├── llm/               ←── LLM 后端
         │   ├── sessions.py    ←── LiteLLMSession (主力)
         │   ├── failover.py    ←── AutoFailoverSession (多后端容错)
@@ -32,9 +36,8 @@ core/agent.py           ←── ZeroAgent: 组装所有组件
         │   ├── runtime.py     ←── 发现、加载、三类事件、注册归属
         │   ├── context.py     ←── 面向插件的稳定 API
         │   ├── events.py      ←── 通知 / 变换 / 门控契约
-        │   ├── sandbox.py     ←── code_run 的可选进程沙箱（sandbox-exec / bwrap）
         │   └── builtin/       ←── permission_gate, skills_index, mcp_client,
-        │                           path_policy, shell_policy
+        │                           path_policy
         │
         ├── memory/            ←── 记忆管理
         │   └── manager.py     ←── L0-L4 分层记忆
@@ -108,7 +111,8 @@ LLM 返回 tool_calls → ToolRegistry.dispatch()
 task contract 与证据账本后续跑（预算 10 分钟 5 次），空闲时直接重启、不恢复对话。
 权限门控的 `permissions.mode` 决定是否执行这一层：`full`（默认）不执行任何
 `on_tool_call` 门控，`ask` 才启用审批与拦截。与模式无关的两层是：
-`extensions.sandbox`（`code_run` 的进程沙箱）和 `zero_agent/core/safety.py`
+`extensions.sandbox` 配置驱动的 `core/policy/sandbox.py`（`code_run` 的进程沙箱）
+和 `zero_agent/core/safety.py`
 （写入系统目录/凭据/用户重要数据与 `.git` 的硬拒绝）。仓库源码可写，
 自我升级链路因此不受影响。
 

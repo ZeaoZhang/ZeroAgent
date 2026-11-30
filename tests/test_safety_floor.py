@@ -183,7 +183,7 @@ def test_code_run_script_path_is_analyzed_without_sandbox(tmp_path: Path) -> Non
 
 
 def test_sandbox_active_skips_static_floor(tmp_path: Path) -> None:
-    from zero_agent.extensions.sandbox import will_apply
+    from zero_agent.core.policy.sandbox import will_apply
 
     config = _config(tmp_path, sandbox_mode="auto")
     if not will_apply(str(config.workspace_dir), config.sandbox_mode):

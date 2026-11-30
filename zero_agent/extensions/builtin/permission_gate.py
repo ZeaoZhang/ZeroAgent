@@ -35,7 +35,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from zero_agent.extensions.builtin import path_policy, shell_policy
+from zero_agent.core.policy import shell_policy
+from zero_agent.extensions.builtin import path_policy
 
 # 受保护的写入目标：扩展根目录下的这些相对路径修改前必须经人类同意
 _PROTECTED_RELATIVE: Tuple[str, ...] = ("skills", "extensions", "mcp.json")

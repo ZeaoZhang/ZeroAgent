@@ -226,7 +226,7 @@ def command_denial(args: Any, workspace: str) -> str:
         拒绝原因；允许执行时返回空串.
     """
 
-    from zero_agent.extensions.builtin import shell_policy
+    from zero_agent.core.policy import shell_policy
 
     parts: List[str] = []
     script = args.get("script") if isinstance(args, dict) else None

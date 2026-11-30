@@ -15,7 +15,7 @@ import pytest
 
 from tests.test_safety_floor import _config
 from zero_agent.core import safety
-from zero_agent.extensions import sandbox
+from zero_agent.core.policy import sandbox
 
 
 @pytest.mark.parametrize(

@@ -518,7 +518,7 @@ class TestLinuxSandboxBindsTempDir:
     """Linux 沙箱必须把临时目录绑成可写，否则脚本落盘后命令必然失败."""
 
     def test_wrap_binds_temp_dirs(self, tmp_path: Path, monkeypatch) -> None:
-        from zero_agent.extensions import sandbox
+        from zero_agent.core.policy import sandbox
 
         monkeypatch.setattr(sandbox, "_linux_available", lambda: True)
         monkeypatch.setattr(sys, "platform", "linux")

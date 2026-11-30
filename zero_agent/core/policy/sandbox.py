@@ -32,7 +32,7 @@ from typing import Dict, Iterable, List, Tuple
 VALID_MODES = ("off", "auto", "macos", "linux")
 DEFAULT_MODE = "auto"
 
-_logger = logging.getLogger("zero_agent.extensions.sandbox")
+_logger = logging.getLogger("zero_agent.core.policy.sandbox")
 
 # 功能探测结果缓存：同一进程内只探测一次
 _PROBE_CACHE: Dict[str, bool] = {}
