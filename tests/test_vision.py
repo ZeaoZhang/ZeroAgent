@@ -1,5 +1,6 @@
 """Tests for config-driven multimodal backend calls."""
 
+import base64
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from zero_agent.core.types import StepAction
 from zero_agent.llm import sessions as sessions_module
 from zero_agent.llm.sessions import LiteLLMSession
 from zero_agent.tools.registry import ToolRegistry
+from zero_agent.utils.image_input import build_initial_user_content
 
 
 def _response(text: str):
@@ -43,7 +45,7 @@ def test_vision_uses_backend_connection_and_image_content(monkeypatch) -> None:
     monkeypatch.setattr(
         sessions_module,
         "_image_to_data_url",
-        lambda _image, _max_pixels: "data:image/jpeg;base64,encoded",
+        lambda *_: "data:image/jpeg;base64,encoded",
     )
 
     def fake_completion(**kwargs):
@@ -313,3 +315,150 @@ def test_failover_session_delegates_vision_to_active_backend() -> None:
 
     session = AutoFailoverSession(Client(), [])
     assert session.vision("screen.png", "describe") == "delegated"
+
+
+# ---- native image attachments (path refs expanded at request time) ----
+
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _native_messages(path) -> list[dict]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"look [image:{path}]"},
+                {"type": "image_ref", "path": str(path)},
+            ],
+        }
+    ]
+
+
+def test_image_ref_expands_only_at_wire_boundary(tmp_path) -> None:
+    image = tmp_path / "screen.png"
+    image.write_bytes(_PNG_1X1)
+    session = LiteLLMSession(
+        LLMBackendConfig(
+            name="vision",
+            provider="openai",
+            api_key="key",
+            api_base="https://relay.example/v1",
+            model="vision-model",
+            vision=True,
+        )
+    )
+    messages = _native_messages(image)
+
+    wire = session._provider_messages(messages)
+
+    assert messages[0]["content"][1] == {"type": "image_ref", "path": str(image)}
+    content = wire[0]["content"]
+    assert [part["type"] for part in content] == ["text", "image_url"]
+    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_text_only_backend_drops_image_bytes_but_keeps_path(tmp_path) -> None:
+    image = tmp_path / "screen.png"
+    image.write_bytes(_PNG_1X1)
+    session = LiteLLMSession(
+        LLMBackendConfig(
+            name="text",
+            provider="openai",
+            api_key="key",
+            api_base="https://relay.example/v1",
+            model="text-model",
+            vision=False,
+        )
+    )
+
+    wire = session._provider_messages(_native_messages(image))
+
+    assert all(part["type"] != "image_url" for part in wire[0]["content"])
+    assert f"[image:{image}]" in wire[0]["content"][0]["text"]
+
+
+def test_anthropic_image_ref_uses_native_source_block(tmp_path) -> None:
+    image = tmp_path / "screen.png"
+    image.write_bytes(_PNG_1X1)
+    session = LiteLLMSession(
+        LLMBackendConfig(
+            name="claude",
+            provider="anthropic",
+            api_key="key",
+            api_base="https://relay.example/v1",
+            model="claude-model",
+            vision=True,
+        )
+    )
+
+    wire = session._provider_messages(_native_messages(image))
+
+    image_blocks = [part for part in wire[0]["content"] if part["type"] == "image"]
+    assert len(image_blocks) == 1
+    assert image_blocks[0]["source"]["type"] == "base64"
+    assert image_blocks[0]["source"]["media_type"] == "image/png"
+
+
+def test_old_image_refs_are_not_resent(tmp_path) -> None:
+    session = LiteLLMSession(
+        LLMBackendConfig(
+            name="vision",
+            provider="openai",
+            api_key="key",
+            api_base="https://relay.example/v1",
+            model="vision-model",
+            vision=True,
+        )
+    )
+    image = tmp_path / "screen.png"
+    image.write_bytes(_PNG_1X1)
+    messages = [
+        {"role": "user", "content": [{"type": "image_ref", "path": str(image)}]}
+        for _ in range(session._MAX_CONTEXT_IMAGES + 2)
+    ]
+
+    wire = session._provider_messages(messages)
+
+    image_parts = [
+        part
+        for message in wire
+        for part in message["content"]
+        if part["type"] == "image_url"
+    ]
+    # The latest attachment message is always fully expanded; only older
+    # messages are capped, and each has one ref here.
+    assert len(image_parts) == session._MAX_CONTEXT_IMAGES + 1
+    markers = [
+        part["text"]
+        for message in wire
+        for part in message["content"]
+        if part["type"] == "text"
+    ]
+    assert markers.count(f"[image:{image}]") == 1
+
+
+def test_image_encoding_preserves_png_alpha(tmp_path) -> None:
+    from io import BytesIO
+    from PIL import Image
+
+    image = tmp_path / "alpha.png"
+    Image.new("RGBA", (32, 32), (255, 0, 0, 128)).save(image)
+
+    url = sessions_module._image_to_data_url(str(image), 1_440_000, 500_000)
+
+    assert url.startswith("data:image/png;base64,")
+    decoded = base64.b64decode(url.split(",", 1)[1])
+    with Image.open(BytesIO(decoded)) as restored:
+        assert restored.mode == "RGBA"
+
+
+def test_build_initial_user_content_keeps_text_marker_and_ref() -> None:
+    content = build_initial_user_content("what is this?", ["/tmp/a.png"])
+
+    assert content == [
+        {"type": "text", "text": "what is this?\n[image:/tmp/a.png]"},
+        {"type": "image_ref", "path": "/tmp/a.png"},
+    ]

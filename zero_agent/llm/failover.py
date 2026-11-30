@@ -76,6 +76,14 @@ class AutoFailoverSession:
         return self._active.config
 
     @property
+    def supports_native_images(self) -> bool:
+        """Whether the currently active backend can carry native image blocks."""
+        value = getattr(self._active, "supports_native_images", None)
+        if value is not None:
+            return bool(value)
+        return bool(getattr(getattr(self._active, "config", None), "vision", False))
+
+    @property
     def history(self) -> List[Dict[str, Any]]:
         """当前活跃 session 的对话历史."""
         return self._active.history

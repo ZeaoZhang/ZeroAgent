@@ -26,8 +26,8 @@ def register_vision_tools(registry: ToolRegistry, config: AgentConfig) -> None:
         ToolDefinition(
             name="vision",
             description=_t(
-                "使用当前选中的模型理解图片；当前模型不支持视觉时，按配置顺序选择第一个视觉模型。",
-                "Understand an image with the currently selected model; if it does not support vision, use the first vision-capable model in configuration order.",
+                "理解磁盘上的图片，用于工具生成的截图/验证码，或当前模型不支持视觉时的回退；支持视觉时，用户直接附带的图片已随消息原生提供，无需调用本工具。",
+                "Understand an image on disk. Use it for tool-generated screenshots/captchas, or as a fallback when the active model has no vision; with a vision model, user-attached images are already supplied natively and need no call.",
                 lang,
             ),
             parameters={

@@ -1157,6 +1157,81 @@ class TestAgentLoop:
         assert loop.tools_schema == [{"stable": True}]
 
 
+def test_effective_tools_schema_hides_vision_for_vision_client(mock_handler: BaseHandler) -> None:
+    client = _make_mock_client([])
+    client.config = SimpleNamespace(vision=True)
+    loop = AgentLoop(
+        client=client,
+        handler=mock_handler,
+        tools_schema=[
+            {"type": "function", "function": {"name": "vision"}},
+            {"type": "function", "function": {"name": "echo"}},
+        ],
+        max_turns=1,
+        verbose=False,
+    )
+
+    assert [tool["function"]["name"] for tool in loop._effective_tools_schema()] == ["echo"]
+
+    client.config.vision = False
+    assert [tool["function"]["name"] for tool in loop._effective_tools_schema()] == [
+        "vision",
+        "echo",
+    ]
+
+
+def test_tool_attachment_is_added_to_next_user_message(
+    tmp_path, mock_handler: BaseHandler,
+) -> None:
+    image = tmp_path / "shot.png"
+    image.write_bytes(b"png")
+
+    def _shot(_args, _response, _handler):
+        yield "captured\n"
+        return StepOutcome(
+            {"status": "success", "path": str(image)},
+            next_prompt="continue",
+            attachments=(str(image),),
+        )
+
+    mock_handler.registry.register(ToolDefinition(
+        name="shot",
+        description="capture",
+        parameters={"type": "object", "properties": {}},
+        handler=_shot,
+        evidence_kind="read",
+    ))
+    client = _make_mock_client([
+        MockResponse(tool_calls=[MockToolCall(
+            function=MockFunction(name="shot", arguments="{}"),
+            id="call_shot",
+        )]),
+        MockResponse(content="done"),
+    ])
+    loop = AgentLoop(
+        client=client,
+        handler=mock_handler,
+        tools_schema=[],
+        max_turns=3,
+        verbose=False,
+    )
+
+    _exhaust(loop.run("system", "task"))
+
+    next_user = client.message_snapshots[1][0]
+    assert next_user["role"] == "user"
+    assert next_user["content"][0]["type"] == "text"
+    assert next_user["content"][1] == {"type": "image_ref", "path": str(image)}
+
+
+def test_tool_image_paths_accept_web_screenshot_path(tmp_path) -> None:
+    image = tmp_path / "shot.png"
+    image.write_bytes(b"png")
+    outcome = StepOutcome({"status": "success", "path": str(image)})
+
+    assert AgentLoop._tool_image_paths("web_screenshot", outcome) == [str(image)]
+
+
 def _exhaust(gen: Generator) -> Any:
     """消费 generator 并返回最终值."""
     try:

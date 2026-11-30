@@ -160,6 +160,7 @@ class LLMBackendConfig:
         vision_max_tokens: 视觉请求的最大输出 token 数.
         vision_detail: 视觉细节级别 (auto/low/high).
         vision_max_pixels: 本地图片预处理的最大像素数.
+        vision_max_bytes: 本地图片编码后的目标字节上限；超过时降质量/降尺寸.
         max_retries: HTTP 请求失败最大重试次数.
         connect_timeout: TCP 连接超时秒数.
         read_timeout: 读取超时秒数.
@@ -187,6 +188,7 @@ class LLMBackendConfig:
     vision_max_tokens: Optional[int] = 1024
     vision_detail: str = "auto"
     vision_max_pixels: int = 1_440_000
+    vision_max_bytes: int = 500_000
     max_retries: int = 4
     connect_timeout: int = 5
     read_timeout: int = 30

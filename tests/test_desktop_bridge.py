@@ -1297,6 +1297,24 @@ async def test_session_image_handler_serves_preview_from_session_cwd(monkeypatch
         ))
 
 
+def test_normalize_prompt_returns_saved_paths_for_native_attachments() -> None:
+    data_url = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    prompt, image_ids, image_paths = desktop_bridge.normalize_prompt(
+        "what is this?",
+        [{"id": "img-test", "dataUrl": data_url}],
+    )
+
+    assert image_ids == ["img-test"]
+    assert len(image_paths) == 1
+    assert Path(image_paths[0]).is_file()
+    assert f"[image:{image_paths[0]}]" in prompt
+
+
 def test_desktop_bridge_ws_requires_query_token_and_sends_bridge_ready() -> None:
     async def run() -> None:
         client = await _open_test_client()
@@ -1746,6 +1764,28 @@ def test_run_agent_turn_keeps_cumulative_partial_once() -> None:
     assert sess.messages[-1]["role"] == "assistant"
     assert sess.messages[-1]["content"] == "Hello"
     assert "HelHello" not in sess.messages[-1]["content"]
+
+
+def test_run_agent_turn_forwards_image_paths_to_runner() -> None:
+    class DummyRunner:
+        def __init__(self):
+            self.images = None
+
+        def put_task(self, prompt, images=None, task_mode=None, plan_path=None, prompt_capabilities=None):
+            self.images = images
+            out = queue.Queue()
+            out.put(_terminal("completed", "completion_certificate", "done"))
+            return out
+
+    manager = desktop_bridge.AgentManager()
+    sess = manager.create_session(cwd=manager.workspace_dir)
+    runner = DummyRunner()
+    sess.agent = runner
+    sess.status = "running"
+
+    manager.run_agent_turn(sess, "look [image:/tmp/a.png]", ["/tmp/a.png"])
+
+    assert runner.images == ["/tmp/a.png"]
 
 
 def test_run_agent_turn_refreshes_token_usage() -> None:

@@ -14,6 +14,7 @@ import logging
 import os
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional
 from urllib.parse import urlsplit
@@ -130,35 +131,160 @@ def _usage_from_chunk(chunk: Any) -> Any:
     return data if recovered else usage
 
 
-def _image_to_data_url(image_input: str | Path | Any, max_pixels: int) -> str:
-    """Convert a path or PIL image to an OpenAI-compatible JPEG data URL."""
+_DEFAULT_IMAGE_MAX_BYTES = 500_000
+_JPEG_IMAGE_QUALITY = 80
+_JPEG_QUALITY_STEPS = (70, 60, 50, 40)
+_IMAGE_SCALE_STEPS = (0.75, 0.5, 0.35, 0.25)
+_MIN_IMAGE_EDGE = 100
+
+
+def _encode_image(image: Any, fmt: str, quality: Optional[int] = None) -> bytes:
+    """Encode one Pillow image candidate, returning empty bytes on failure."""
+    output = io.BytesIO()
+    try:
+        if fmt == "JPEG":
+            image.convert("RGB").save(
+                output,
+                format=fmt,
+                quality=quality or _JPEG_IMAGE_QUALITY,
+                optimize=True,
+            )
+        else:
+            image.save(output, format=fmt, optimize=True)
+    except Exception:
+        return b""
+    return output.getvalue()
+
+
+def _image_has_alpha(image: Any) -> bool:
+    """Whether encoding as JPEG would lose visible transparency."""
+    return image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in getattr(image, "info", {})
+    )
+
+
+def _image_to_data_url(
+    image_input: str | Path | Any,
+    max_pixels: int,
+    max_bytes: int = _DEFAULT_IMAGE_MAX_BYTES,
+) -> str:
+    """Convert a path or PIL image to a provider-compatible data URL.
+
+    Mirrors the useful parts of omp's image pipeline instead of blindly
+    converting everything to JPEG:
+
+    - tiny images already within the pixel/byte budget keep their original
+      PNG/JPEG bytes (screenshots and line art stay lossless);
+    - images with alpha stay PNG (JPEG would turn transparency black);
+    - larger images try PNG vs JPEG and keep the smaller, then lower JPEG
+      quality and dimensions until the byte budget is met.
+    """
     try:
         from PIL import Image
     except ImportError as exc:
         raise LLMError("Vision requires Pillow; install zero-agent[memory]") from exc
 
+    original_bytes: Optional[bytes] = None
+    original_mime: Optional[str] = None
     if isinstance(image_input, (str, Path)):
-        with Image.open(image_input) as opened:
+        raw = Path(image_input).read_bytes()
+        with Image.open(io.BytesIO(raw)) as opened:
             image = opened.copy()
+            fmt = (opened.format or "").upper()
+            original_mime = Image.MIME.get(fmt)
+        original_bytes = raw
     elif hasattr(image_input, "size") and hasattr(image_input, "save"):
         image = image_input
     else:
         raise TypeError("image_input must be an image path or PIL Image")
 
     width, height = image.size
-    if max_pixels > 0 and width * height > max_pixels:
+    within_pixels = max_pixels <= 0 or width * height <= max_pixels
+    if (
+        original_bytes
+        and original_mime in ("image/png", "image/jpeg")
+        and within_pixels
+        and max_bytes > 0
+        and len(original_bytes) <= max_bytes // 4
+    ):
+        encoded = base64.b64encode(original_bytes).decode("ascii")
+        return f"data:{original_mime};base64,{encoded}"
+
+    if not within_pixels:
         scale = (max_pixels / (width * height)) ** 0.5
         image = image.resize(
             (max(1, int(width * scale)), max(1, int(height * scale))),
             Image.Resampling.LANCZOS,
         )
-    if image.mode not in ("RGB", "L"):
-        image = image.convert("RGB")
 
-    output = io.BytesIO()
-    image.save(output, format="JPEG", quality=80, optimize=True)
-    encoded = base64.b64encode(output.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+    has_alpha = _image_has_alpha(image)
+    if has_alpha and image.mode not in ("RGBA", "LA"):
+        image = image.convert("RGBA")
+
+    def encode_candidates(target: Any) -> list[tuple[bytes, str]]:
+        candidates: list[tuple[bytes, str]] = []
+        png = _encode_image(target, "PNG")
+        if png:
+            candidates.append((png, "image/png"))
+        if not has_alpha:
+            jpeg = _encode_image(target, "JPEG", _JPEG_IMAGE_QUALITY)
+            if jpeg:
+                candidates.append((jpeg, "image/jpeg"))
+        return candidates
+
+    candidates = encode_candidates(image)
+    if not candidates:
+        raise LLMError("Vision image preparation failed: no usable encoder")
+    best_bytes, best_mime = min(candidates, key=lambda item: len(item[0]))
+
+    def fits() -> bool:
+        return max_bytes <= 0 or len(best_bytes) <= max_bytes
+
+    if not fits() and not has_alpha:
+        for quality in _JPEG_QUALITY_STEPS:
+            jpeg = _encode_image(image, "JPEG", quality)
+            if jpeg and (not best_bytes or len(jpeg) < len(best_bytes)):
+                best_bytes, best_mime = jpeg, "image/jpeg"
+            if fits():
+                break
+
+    if not fits():
+        for scale in _IMAGE_SCALE_STEPS:
+            width, height = image.size
+            target_width = int(width * scale)
+            target_height = int(height * scale)
+            if target_width < _MIN_IMAGE_EDGE or target_height < _MIN_IMAGE_EDGE:
+                break
+            if target_width >= width and target_height >= height:
+                continue
+            resized = image.resize(
+                (target_width, target_height),
+                Image.Resampling.LANCZOS,
+            )
+            for candidate, mime in encode_candidates(resized):
+                if len(candidate) < len(best_bytes):
+                    best_bytes, best_mime = candidate, mime
+            if fits():
+                break
+
+    encoded = base64.b64encode(best_bytes).decode("ascii")
+    return f"data:{best_mime};base64,{encoded}"
+
+
+@lru_cache(maxsize=32)
+def _image_ref_to_data_url(
+    path: str,
+    max_pixels: int,
+    max_bytes: int,
+    mtime_ns: int,
+    size: int,
+) -> str:
+    """Encode one on-disk image reference, cached by path+mtime+size.
+
+    The cache keeps repeated turns over the same attachment from re-encoding
+    the image every request. History still stores only the path.
+    """
+    return _image_to_data_url(path, max_pixels, max_bytes)
 
 
 def _vision_messages_for_provider(
@@ -176,6 +302,9 @@ def _vision_messages_for_provider(
             continue
         blocks = []
         for part in content:
+            if not isinstance(part, dict):
+                blocks.append(part)
+                continue
             if part.get("type") == "text":
                 blocks.append(part)
             elif part.get("type") == "image_url":
@@ -191,6 +320,13 @@ def _vision_messages_for_provider(
                             "data": data,
                         },
                     })
+                else:
+                    blocks.append(part)
+            else:
+                # Keep tool_result/tool_use and other provider blocks intact;
+                # this converter now runs on full chat history, not just the
+                # stateless vision request.
+                blocks.append(part)
         converted.append({**message, "content": blocks})
     return converted
 
@@ -326,6 +462,11 @@ class LiteLLMSession:
         self._cache_metrics_available: bool = False
         self._last_prompt_tokens: int = 0
         self._trim_keep_rate = 0.5
+
+    @property
+    def supports_native_images(self) -> bool:
+        """Whether this session can carry image blocks in normal chat."""
+        return bool(getattr(self.config, "vision", False))
 
     @property
     def history(self) -> List[Dict[str, Any]]:
@@ -811,6 +952,7 @@ class LiteLLMSession:
             image_url = _image_to_data_url(
                 image_input,
                 max_pixels or self.config.vision_max_pixels,
+                int(getattr(self.config, "vision_max_bytes", 0) or 0),
             )
         except LLMError:
             raise
@@ -971,11 +1113,128 @@ class LiteLLMSession:
 
         return kwargs
 
+    # Keep the wire payload bounded: old attachments stay as path markers but
+    # are not re-encoded into every request.
+    _MAX_CONTEXT_IMAGES = 4
+
+    @staticmethod
+    def _content_has_marker(msg: Dict[str, Any], marker: str) -> bool:
+        content = msg.get("content")
+        if isinstance(content, str):
+            return marker in content
+        if isinstance(content, list):
+            return any(
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and marker in str(part.get("text") or "")
+                for part in content
+            )
+        return False
+
+    def _expand_image_refs(
+        self,
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Expand path-only image refs into provider image blocks.
+
+        History keeps ``{"type": "image_ref", "path": ...}``; the base64 data
+        URL exists only in the outgoing request. Text-only backends get the
+        path marker instead, so the ``vision`` tool remains the fallback.
+        """
+        image_msg_indices = [
+            index
+            for index, msg in enumerate(messages)
+            if isinstance(msg.get("content"), list)
+            and any(
+                isinstance(part, dict) and part.get("type") == "image_ref"
+                for part in msg["content"]
+            )
+        ]
+        if not image_msg_indices:
+            return messages
+        last_image_index = image_msg_indices[-1]
+
+        vision_enabled = bool(getattr(self.config, "vision", False))
+        max_pixels = int(getattr(self.config, "vision_max_pixels", 0) or 0)
+        max_bytes = int(getattr(self.config, "vision_max_bytes", 0) or 0)
+        detail = str(getattr(self.config, "vision_detail", "auto") or "auto")
+        older_remaining = sum(
+            1
+            for index, msg in enumerate(messages)
+            if index != last_image_index
+            and isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict) and part.get("type") == "image_ref"
+        )
+        expanded: List[Dict[str, Any]] = []
+
+        for index, msg in enumerate(messages):
+            content = msg.get("content")
+            if not isinstance(content, list):
+                expanded.append(msg)
+                continue
+
+            new_content: List[Any] = []
+            changed = False
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image_ref":
+                    new_content.append(part)
+                    continue
+
+                changed = True
+                is_latest = index == last_image_index
+                keep = is_latest or older_remaining <= self._MAX_CONTEXT_IMAGES
+                if not is_latest:
+                    older_remaining -= 1
+                path = str(part.get("path") or "")
+                marker = f"[image:{path}]"
+
+                if not keep or not vision_enabled:
+                    if not self._content_has_marker(msg, marker):
+                        new_content.append({"type": "text", "text": marker})
+                    continue
+
+                try:
+                    info = os.stat(path)
+                    url = _image_ref_to_data_url(
+                        path,
+                        int(part.get("max_pixels") or max_pixels),
+                        int(part.get("max_bytes") or max_bytes),
+                        int(info.st_mtime_ns),
+                        int(info.st_size),
+                    )
+                except Exception as exc:
+                    _logger.warning(
+                        "Failed to expand image ref path=%s: %s",
+                        path,
+                        _redact_error(exc, self.config.api_key),
+                    )
+                    new_content.append({
+                        "type": "text",
+                        "text": f"[image unavailable: {path}]",
+                    })
+                    continue
+
+                new_content.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": url,
+                        "detail": str(part.get("detail") or detail),
+                    },
+                })
+
+            expanded.append({**msg, "content": new_content} if changed else msg)
+
+        return expanded
+
     def _provider_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Return messages in the wire format expected by the configured API."""
         provider = (self.config.provider or "").lower()
         api_mode = self.config.api_mode or "chat_completions"
-        if api_mode == "chat_completions" and provider != "anthropic":
+        messages = self._expand_image_refs(messages)
+        if provider == "anthropic":
+            return _vision_messages_for_provider(messages, provider)
+        if api_mode == "chat_completions":
             return self._fix_messages(msgs_claude_to_openai(messages))
         return messages
 

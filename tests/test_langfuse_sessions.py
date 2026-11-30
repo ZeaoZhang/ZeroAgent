@@ -155,7 +155,7 @@ def test_vision_call_creates_one_generation_with_vision_model(monkeypatch) -> No
     )
     monkeypatch.setattr(
         "zero_agent.llm.sessions._image_to_data_url",
-        lambda image, max_pixels: "data:image/png;base64,AAAA",
+        lambda *args: "data:image/png;base64,AAAA",
     )
     tracer = RecordingTracer()
     session = LiteLLMSession(_config(stream=False, vision=True), tracer=tracer)

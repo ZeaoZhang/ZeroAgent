@@ -16,7 +16,7 @@ import weakref
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterable, List, Optional
+from typing import Any, Dict, Generator, Iterable, List, Optional, Union
 
 from zero_agent.core.config import (
     PERMISSION_MODES,
@@ -623,7 +623,7 @@ class ZeroAgent:
         self,
         user_input: str,
         system_prompt: Optional[str] = None,
-        initial_user_content: Optional[str] = None,
+        initial_user_content: Optional[Union[str, List[Dict[str, Any]]]] = None,
         *,
         initial_mode: TaskMode = TaskMode.OPEN,
         plan_path: Optional[str] = None,

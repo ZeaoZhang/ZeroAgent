@@ -142,6 +142,9 @@ llm_backends:
     #   X-Request-Source: ZeroAgent
 
     # Thinking and vision capabilities.
+    # vision: true 时用户上传的图片会直接作为原生图片块进入当前对话，
+    # 工具生成的截图也会自动附加；vision 工具不会出现在工具列表。
+    # vision: false 时图片只保留路径标记，由 vision 工具按需分析。
     thinking_type: null
     thinking_budget_tokens: null
     vision: false
@@ -149,6 +152,7 @@ llm_backends:
     vision_max_tokens: 1024
     vision_detail: auto
     vision_max_pixels: 1440000
+    vision_max_bytes: 500000
 
     # OpenAI service tier option for supported endpoints.
     service_tier: null
@@ -187,6 +191,7 @@ llm_backends:
   #   vision_max_tokens: 1024
   #   vision_detail: auto
   #   vision_max_pixels: 1440000
+  #   vision_max_bytes: 500000
   #   service_tier: null
   #   health_check_interval: 60
   #   spring_back_multiplier: 1.0

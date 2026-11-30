@@ -47,6 +47,7 @@ llm_backends:
     vision_max_tokens: 512
     vision_detail: high
     vision_max_pixels: 900000
+    vision_max_bytes: 400000
     tool_output_max_chars: 1234
 """,
         encoding="utf-8",
@@ -66,6 +67,7 @@ llm_backends:
     assert config.llm_backends["backup"].vision_max_tokens == 512
     assert config.llm_backends["backup"].vision_detail == "high"
     assert config.llm_backends["backup"].vision_max_pixels == 900000
+    assert config.llm_backends["backup"].vision_max_bytes == 400000
     assert config.llm_backends["backup"].tool_output_max_chars == 1234
     assert config.llm_backends["primary"].tool_output_max_chars == 4000
 

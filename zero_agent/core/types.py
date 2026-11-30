@@ -151,6 +151,9 @@ class StepOutcome:
     reason: str = ""
     terminal_status: Optional[TerminalStatus] = None
     next_prompt_suffix: Optional[str] = None
+    # Local files the next model request should attach as native images.
+    # Text-only backends receive their paths instead and can call ``vision``.
+    attachments: tuple[str, ...] = ()
 
 
 @dataclass

@@ -11,7 +11,7 @@ import hashlib
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Optional, Union
 
 from zero_agent.core.interruption import classify_interruption
 from zero_agent.core.interfaces import LLMClient, ToolDispatcher
@@ -72,11 +72,30 @@ class AgentLoop:
         self.turn_offset = max(0, int(turn_offset or 0))
         self.system_prompt_factory: Optional[Callable[[], str]] = None
 
+    def _effective_tools_schema(self) -> List[Dict[str, Any]]:
+        """Hide the stateless vision tool when the active model sees images.
+
+        Backend switching and failover can change the active client's
+        capability mid-session, so this is evaluated per turn instead of at
+        construction. Text-protocol sessions report no native image support.
+        """
+        native_images = getattr(self.client, "supports_native_images", None)
+        if native_images is None:
+            config = getattr(self.client, "config", None)
+            native_images = bool(getattr(config, "vision", False))
+        if not native_images:
+            return self.tools_schema
+        return [
+            tool
+            for tool in self.tools_schema
+            if (tool.get("function") or {}).get("name") != "vision"
+        ]
+
     def run(
         self,
         system_prompt: str,
         user_input: str,
-        initial_user_content: Optional[str] = None,
+        initial_user_content: Optional[Union[str, List[Dict[str, Any]]]] = None,
         system_prompt_factory: Optional[Callable[[], str]] = None,
     ) -> Generator[Any, None, TerminalEvent]:
         """Execute the agent loop and return one typed terminal event.
@@ -124,7 +143,7 @@ class AgentLoop:
             "model": self._model_name(),
             "system_prompt": self.client.system,
             "messages": messages,
-            "tools": self.tools_schema,
+            "tools": self._effective_tools_schema(),
             "max_turns": self.handler.max_turns,
             "session_id": getattr(agent_config, "_desktop_session_id", None),
             "handler": self.handler,
@@ -178,7 +197,7 @@ class AgentLoop:
                 self._notify("turn_start", {
                     "turn": display_turn,
                     "messages": messages,
-                    "tools": self.tools_schema,
+                    "tools": self._effective_tools_schema(),
                     "model": self._model_name(),
                     "handler": self.handler,
                 })
@@ -189,7 +208,7 @@ class AgentLoop:
                 self._notify("llm_before", {
                     "turn": display_turn,
                     "messages": messages,
-                    "tools": self.tools_schema,
+                    "tools": self._effective_tools_schema(),
                     "model": self._model_name(),
                     "system_prompt": self.client.system,
                     "handler": self.handler,
@@ -209,7 +228,9 @@ class AgentLoop:
                     chat_kwargs["transform"] = transform
 
                 response_gen = self.client.chat(
-                    messages=messages, tools=self.tools_schema, **chat_kwargs,
+                    messages=messages,
+                    tools=self._effective_tools_schema(),
+                    **chat_kwargs,
                 )
 
                 if self.verbose:
@@ -383,6 +404,7 @@ class AgentLoop:
                 })
 
                 tool_results: List[Dict[str, Any]] = []
+                tool_image_paths: List[str] = []
                 action_results: List[tuple[str, Dict[str, Any], Any]] = []
                 next_prompts: set[str] = set()
                 turn_terminal: Optional[TerminalEvent] = None
@@ -423,6 +445,10 @@ class AgentLoop:
 
                     if tool_name not in {"no_tool", "complete_task", "update_working_checkpoint"}:
                         action_results.append((tool_name, args, outcome.data))
+
+                    for path in self._tool_image_paths(tool_name, outcome):
+                        if path not in tool_image_paths:
+                            tool_image_paths.append(path)
 
                     if outcome.action == StepAction.WAIT_FOR_USER:
                         turn_terminal = TerminalEvent(
@@ -581,7 +607,9 @@ class AgentLoop:
                         "Use the collected evidence to finish, or change the action/source. "
                         "Do not repeat the same call."
                     )
-                messages = self._build_next_messages(next_prompt, tool_results)
+                messages = self._build_next_messages(
+                    next_prompt, tool_results, tool_image_paths,
+                )
 
                 self._notify("turn_end", {
                     "turn": display_turn,
@@ -692,19 +720,68 @@ class AgentLoop:
             self.client._last_tools_json = ""
 
     @staticmethod
+    def _tool_image_paths(tool_name: str, outcome: StepOutcome) -> List[str]:
+        """Return local image files a tool wants the next request to include."""
+        raw: List[Any] = []
+        attachments = getattr(outcome, "attachments", ())
+        if isinstance(attachments, (str, bytes, os.PathLike)):
+            raw.append(attachments)
+        elif isinstance(attachments, (list, tuple)):
+            raw.extend(attachments)
+
+        data = outcome.data
+        if isinstance(data, dict):
+            for key in ("image_paths", "images", "attachments", "image_path"):
+                value = data.get(key)
+                if isinstance(value, str):
+                    raw.append(value)
+                elif isinstance(value, (list, tuple)):
+                    raw.extend(value)
+            if (
+                data.get("status") == "success"
+                and data.get("path")
+                and (
+                    tool_name == "web_screenshot"
+                    or "screenshot" in tool_name
+                )
+            ):
+                raw.append(data["path"])
+
+        paths: List[str] = []
+        for item in raw:
+            if not isinstance(item, (str, os.PathLike)):
+                continue
+            path = os.path.abspath(os.path.expanduser(str(item)))
+            if path and path not in paths and os.path.isfile(path):
+                paths.append(path)
+        return paths
+
+    @staticmethod
     def _build_next_messages(
         next_prompt: str,
         tool_results: List[Dict[str, Any]],
+        image_paths: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Build the next-turn message payload.
 
         LiteLLMSession normalizes this custom field into provider-native
-        ``role=tool`` messages before sending the API request.
+        ``role=tool`` messages before sending the API request. Tool-produced
+        images become path refs here; the session expands them only for a
+        vision-capable model and downgrades them to path markers otherwise.
         """
+        content: Any = next_prompt
+        if image_paths:
+            content = [
+                {"type": "text", "text": next_prompt},
+                *[
+                    {"type": "image_ref", "path": path}
+                    for path in image_paths
+                ],
+            ]
         return [
             {
                 "role": "user",
-                "content": next_prompt,
+                "content": content,
                 "tool_results": tool_results,
             }
         ]

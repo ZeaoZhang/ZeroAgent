@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from zero_agent.core.agent import ZeroAgent
 from zero_agent.core.types import TaskMode, TerminalEvent, TerminalStatus
+from zero_agent.utils.image_input import build_initial_user_content
 
 
 def _consume_agent_run(
@@ -558,7 +559,7 @@ class AgentRunner:
         Args:
             query: 用户输入 / 任务描述.
             source: 来源标识 (e.g. "telegram", "user", "subagent:xxx").
-            images: 图片路径列表 (预留, 当前未实现).
+            images: 图片文件路径列表；作为原生图片引用挂到首条 user message。
             task_mode: 新任务的初始 TaskMode，默认 OPEN.
             plan_path: PLAN/EXECUTING 任务必须提供的 plan 文件路径.
             prompt_capabilities: 本次任务运行环境支持的能力提示块.
@@ -728,6 +729,11 @@ class AgentRunner:
                         "initial_mode": task_mode,
                         "plan_path": plan_path,
                     }
+                    initial_user_content = build_initial_user_content(
+                        query, task.get("images") or [],
+                    )
+                    if initial_user_content:
+                        run_kwargs["initial_user_content"] = initial_user_content
                     if prompt_capabilities:
                         run_kwargs["prompt_capabilities"] = prompt_capabilities
                     gen = self._agent.run(query, **run_kwargs)

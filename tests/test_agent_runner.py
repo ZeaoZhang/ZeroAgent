@@ -481,6 +481,32 @@ class TestAgentRunnerTaskDispatch:
         thread.join(timeout=3)
         assert not thread.is_alive()
 
+    def test_put_task_forwards_native_image_content(self, mock_agent: ZeroAgent, monkeypatch, tmp_path) -> None:
+        seen = {}
+
+        def fake_run(prompt, **kwargs):
+            seen["prompt"] = prompt
+            seen["initial_user_content"] = kwargs.get("initial_user_content")
+            yield prompt
+            return TerminalEvent(
+                status=TerminalStatus.COMPLETED,
+                reason="completion_certificate",
+            )
+
+        monkeypatch.setattr(mock_agent, "run", fake_run)
+        image = tmp_path / "screen.png"
+        runner = AgentRunner(mock_agent)
+        dq = runner.put_task("look at this", images=[str(image)])
+
+        assert dq.get(timeout=3)["type"] == "chunk"
+        assert dq.get(timeout=3)["type"] == "terminal"
+        assert seen["prompt"] == "look at this"
+        assert seen["initial_user_content"] == [
+            {"type": "text", "text": f"look at this\n[image:{image}]"},
+            {"type": "image_ref", "path": str(image)},
+        ]
+        runner.stop()
+
     def test_inc_out_emits_incremental_chunks(self, mock_agent: ZeroAgent, monkeypatch) -> None:
         def fake_run(_prompt, **kwargs):
             yield "Hel"

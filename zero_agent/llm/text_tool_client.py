@@ -66,6 +66,11 @@ class TextToolSession:
         return getattr(self.backend, "config", None)
 
     @property
+    def supports_native_images(self) -> bool:
+        """Text-protocol prompts flatten messages, so images stay path refs."""
+        return False
+
+    @property
     def history(self) -> List[Dict[str, Any]]:
         return getattr(self.backend, "history", [])
 

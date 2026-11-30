@@ -1879,7 +1879,7 @@ class AgentManager:
         task_mode: TaskMode = TaskMode.OPEN,
         plan_path: Optional[str] = None,
     ) -> dict:
-        prompt, image_ids = normalize_prompt(prompt, images)
+        prompt, image_ids, image_paths = normalize_prompt(prompt, images)
         visible_text = str(display_text if display_text is not None else prompt).strip()
         with self.lock:
             sess = self.sessions.get(sid)
@@ -1891,6 +1891,7 @@ class AgentManager:
                     "prompt": prompt,
                     "display_content": visible_text,
                     "image_ids": image_ids,
+                    "image_paths": image_paths,
                 }
                 sess.pending_turns.append(queued)
                 try:
@@ -1924,7 +1925,7 @@ class AgentManager:
             sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": time.time(), "partial": True}
             t = threading.Thread(
                 target=self.run_agent_turn,
-                args=(sess, prompt, None),
+                args=(sess, prompt, image_paths),
                 kwargs={"task_mode": task_mode, "plan_path": plan_path},
                 daemon=True,
                 name=f"Turn-{sid}",
@@ -2236,7 +2237,11 @@ class AgentManager:
         }
         thread = threading.Thread(
             target=self.run_agent_turn,
-            args=(sess, str(queued.get("prompt") or ""), None),
+            args=(
+                sess,
+                str(queued.get("prompt") or ""),
+                list(queued.get("image_paths") or []),
+            ),
             daemon=True,
             name=f"Queued-Turn-{sess.id}",
         )
@@ -2594,9 +2599,9 @@ def _save_image_data(data_url: str, img_id: str) -> str:
 
 def normalize_prompt(prompt: Any, images: Optional[list] = None):
     """Normalize prompt and images.
-    
+
     images: list of dicts {"id": "img-xxx", "dataUrl": "data:..."} or plain data URLs.
-    Returns: (prompt_text_with_image_tags, image_ids_list)
+    Returns: (prompt_text_with_image_tags, image_ids_list, saved_image_paths)
     """
     images = list(images or [])
     if isinstance(prompt, list):
@@ -2617,6 +2622,7 @@ def normalize_prompt(prompt: Any, images: Optional[list] = None):
 
     # Process images: save to disk, build [image:path] tags
     image_ids = []
+    image_paths = []
     image_tags = []
     for img in images:
         if isinstance(img, dict):
@@ -2630,13 +2636,14 @@ def normalize_prompt(prompt: Any, images: Optional[list] = None):
             path = _save_image_data(data_url, img_id)
             image_tags.append(f"[image:{path}]")
             image_ids.append(img_id)
+            image_paths.append(path)
 
     # Append image tags to prompt
     final_prompt = str(prompt or "")
     if image_tags:
         final_prompt = final_prompt + "\n" + "\n".join(image_tags)
 
-    return final_prompt, image_ids
+    return final_prompt, image_ids, image_paths
 
 
 class _TeeStream:
