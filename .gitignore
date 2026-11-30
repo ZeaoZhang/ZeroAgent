@@ -67,3 +67,8 @@ zero_agent/frontends/desktop/.omx/
 zero_agent/frontends/desktop/src-tauri/gen/
 zero_agent/frontends/desktop/src-tauri/target/
 zero_agent/assets/locale/*/LC_MESSAGES/*.mo
+
+# Local runtime and agent-tool artifacts
+.run/
+.superpowers/
+docs/superpowers/

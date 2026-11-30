@@ -297,8 +297,6 @@ def test_repository_has_no_removed_name_fragments() -> None:
             continue
         if "memory_seed/sops/ultraplan_sop.md" in relative.as_posix():
             continue
-        if relative.as_posix().startswith("docs/superpowers/"):
-            continue
         # Ported modules with legacy GA-derived references (comments, param names)
         if relative.as_posix() in (
             "zero_agent/frontends/worldline.py",
