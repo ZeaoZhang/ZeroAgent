@@ -83,6 +83,26 @@ class ExtensionContext:
 
     # ---- 注册工具 -------------------------------------------------------
 
+    def register_tool(self, definition: ToolDefinition) -> ToolDefinition:
+        """注册一个预构建的 :class:`ToolDefinition`.
+
+        ``ctx.tool(...)`` 面向“``fn(args) -> Any``”的简单插件；需要自定义
+        ``ToolHandler``（流式进度、多参 handler、条件 schema）的扩展用这个方法。
+        两者共用同一套 owner 归属：卸载扩展时工具被撤销，registry 重建后由
+        运行时重放。
+
+        与装饰器形式的差异：handler 的异常不会在这里被吞掉，定义方需要自己
+        返回结构化错误（web 工具集就是这么做的）。
+
+        Args:
+            definition: 已构建的工具定义.
+
+        Returns:
+            传入的 ``definition``，便于链式复用.
+        """
+        self.runtime.register_tool(self.name, definition)
+        return definition
+
     def tool(
         self,
         *,

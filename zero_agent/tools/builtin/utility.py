@@ -29,7 +29,7 @@ import requests
 
 from zero_agent.core.config import AgentConfig
 from zero_agent.tools.registry import ToolRegistry
-from zero_agent.tools.builtin.file import resolve_file_path
+from zero_agent.utils.files import resolve_file_path
 from zero_agent.utils.doc_extract import extract_pdf_quartz, parse_page_spec
 from zero_agent.utils.text import format_error
 

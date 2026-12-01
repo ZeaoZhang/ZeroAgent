@@ -5,10 +5,12 @@ it adds a large amount of tool schema and depends on the optional ``[browser]``
 extra.  ZeroAgent installs this built-in capability extension when extensions
 are enabled and ``extensions.browser`` is not ``off``.
 
-This module is an *activation policy*, not a self-contained tool package: it
-imports the core web toolset (``zero_agent.tools.builtin.web``) and the optional
-browser runtime, and only decides whether to register them.  It must not import
-``zero_agent.frontends.*`` (enforced by ``tests/test_channel_extension_boundaries.py``).
+This extension owns the browser tool implementation (``web.py``) and the optional
+browser runtime; it registers its tool definitions through
+``ctx.register_tool(...)`` so ownership, unload and registry-rebuild replay all
+go through the public extension contract.  It must not import
+``zero_agent.tools.builtin.*`` or ``zero_agent.frontends.*`` (enforced by
+``tests/test_channel_extension_boundaries.py``).
 
 Modes:
     auto: register only when the browser runtime can be imported.
@@ -65,7 +67,7 @@ def setup(ctx: ExtensionContext) -> None:
         )
         return
 
-    from zero_agent.tools.builtin.web import build_web_tools
+    from zero_agent.extensions.builtin.browser_tools.web import build_web_tools
 
     for definition in build_web_tools(ctx.runtime.config):
-        ctx.runtime.register_tool(ctx.name, definition)
+        ctx.register_tool(definition)

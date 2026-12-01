@@ -539,6 +539,49 @@ class TestChannelsBuiltinExtension:
         assert runtime.services == {}
 
 
+class TestPrebuiltToolRegistration:
+    """扩展必须能注册预构建定义，且归属于 Owner."""
+
+    def test_ctx_register_tool_tracks_owner_and_rolls_back(self, tmp_path: Path) -> None:
+        runtime = _runtime(tmp_path)
+        ctx = ExtensionContext("prebuilt", runtime)
+        definition = ToolDefinition(
+            name="stream_tool",
+            description="",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda args, response, handler: None,
+        )
+
+        assert ctx.register_tool(definition) is definition
+        assert runtime.registry.get("stream_tool") is definition
+
+        runtime.track_owner("prebuilt")
+        runtime.unload_owner("prebuilt")
+
+        assert runtime.registry.get("stream_tool") is None
+
+    def test_browser_extension_registers_its_tools_through_ctx(self, tmp_path: Path) -> None:
+        pytest.importorskip("zero_agent.browser.tm_webdriver")
+        from zero_agent.extensions.builtin import browser_tools
+
+        runtime = _runtime(tmp_path)
+        runtime.config = SimpleNamespace(
+            browser_tools="on",
+            language="en",
+            resolved_tool_language="en",
+        )
+        runtime.track_owner("browser_tools")
+
+        browser_tools.setup(ExtensionContext("browser_tools", runtime))
+
+        assert runtime.registry.get("web_scan") is not None
+        assert runtime.registry.owner_of("web_scan") == "browser_tools"
+
+        runtime.unload_owner("browser_tools")
+
+        assert runtime.registry.get("web_scan") is None
+
+
 class TestSkillsIndexCache:
     """索引渲染必须反映 SKILL.md 的改动，而不是命中过期缓存."""
 

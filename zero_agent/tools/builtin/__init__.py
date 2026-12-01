@@ -20,8 +20,9 @@ Virtual/internal tools (handled by engine/Handler, NOT in schema):
     no_tool  — Triggered by engine when LLM produces no tool call
     bad_json — Triggered by engine when LLM produces malformed JSON arguments
 
-Optional browser tools (loaded by the built-in browser_tools extension when
-extensions.browser is auto/on):
+Optional browser tools (implemented and registered by the built-in
+``extensions/builtin/browser_tools`` package when ``extensions.browser`` is
+auto/on):
     web_scan, web_execute_js, web_screenshot, web_tabs, web_cdp, web_input,
     web_network, web_intercept, web_wait, upload, download
 

@@ -89,7 +89,7 @@ zero_agent/
 │       ├── skills_index.py     # skill 发现与描述注入
 │       ├── mcp_client.py       # MCP 工具来源
 │       ├── channels/           # IM 渠道内置扩展（7 个 provider 子进程）
-│       └── browser_tools.py    # 可选浏览器工具包（extensions.browser 控制）
+│       └── browser_tools/      # 可选浏览器工具包（web.py 实现 + 按配置注册）
 │
 └── tools/                      # 工具仍注册进现有 ToolRegistry
 ```
@@ -214,6 +214,7 @@ CLI 退出、桌面端删除/重置会话时显式调用，进程退出时另有
 | 方法 | 语义 | 注册归属 |
 | --- | --- | --- |
 | `ctx.tool(...)` | 注册工具进 `ToolRegistry`；可声明 `effects / write_path_keys / execute_code_keys` | 插件 |
+| `ctx.register_tool(definition)` | 注册预构建 `ToolDefinition`（自定义/流式 handler）；与 `ctx.tool` 共用归属与回滚 | 插件 |
 | `ctx.on_agent_start / on_turn_start / on_turn_end / on_agent_end` | 通知型，返回值忽略 | 插件 |
 | `ctx.on_llm_before / on_llm_after` | 通知型，只观察请求/响应 | 插件 |
 | `ctx.on_tool_before / on_tool_after` | 通知型，只观察工具生命周期 | 插件 |

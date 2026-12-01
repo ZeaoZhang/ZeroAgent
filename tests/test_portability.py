@@ -13,6 +13,7 @@ from zero_agent.core import safety, self_prompt
 from zero_agent.core.config import AgentConfig, LLMBackendConfig
 from zero_agent.tools.builtin import file as file_tools
 from zero_agent.tools.registry import ToolRegistry
+from zero_agent.utils.files import resolve_file_path
 
 _REPO = Path(__file__).resolve().parents[1]
 # ``/Users/<name>`` 与 ``/home/<name>`` 是家目录字面量的两种写法；
@@ -127,7 +128,7 @@ def test_file_tools_expand_tilde(tmp_path: Path, monkeypatch) -> None:
 
     assert (outcome or {}).get("status") == "success"
     assert (tmp_path / "notes" / "a.md").read_text() == "hi"
-    assert file_tools.resolve_file_path("~/notes/a.md", config) == str(
+    assert resolve_file_path("~/notes/a.md", config) == str(
         tmp_path / "notes" / "a.md",
     )
 
@@ -162,7 +163,7 @@ def test_tool_paths_expand_project_workspace_and_home_tokens(
     assert expand_tool_path("<home>/.zeroagent/mcp.json", config.workspace_dir) == str(
         tmp_path / ".zeroagent" / "mcp.json",
     )
-    assert file_tools.resolve_file_path(
+    assert resolve_file_path(
         "<workspace>/notes/a.md", config,
     ) == str(tmp_path / "ws" / "notes" / "a.md")
 

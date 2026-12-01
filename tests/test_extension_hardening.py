@@ -24,7 +24,7 @@ from zero_agent.extensions.builtin import mcp_client, path_policy, permission_ga
 from zero_agent.extensions.context import ExtensionContext
 from zero_agent.extensions.runtime import ExtensionRuntime
 from zero_agent.llm.base import MockResponse
-from zero_agent.tools.builtin.web import build_web_tools
+from zero_agent.extensions.builtin.browser_tools.web import build_web_tools
 from zero_agent.tools.registry import ToolDefinition, ToolRegistry
 
 

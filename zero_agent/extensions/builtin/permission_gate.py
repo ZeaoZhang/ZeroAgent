@@ -349,7 +349,7 @@ def _resolve_write_path(path: str, runtime: Any) -> str:
     Returns:
         解析后的路径.
     """
-    from zero_agent.tools.builtin.file import resolve_file_path
+    from zero_agent.utils.files import resolve_file_path
 
     if not path or os.path.isabs(os.path.expanduser(path)):
         return path

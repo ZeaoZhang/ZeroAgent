@@ -8,7 +8,7 @@ display_path: 把家目录下的路径渲染成 ``~/...``（提示词/日志展�
 import os
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 
 def display_path(path: str, project_root_path: str = "") -> str:
@@ -83,6 +83,35 @@ def expand_tool_path(path: str, workspace_dir: str = "") -> str:
         if text.startswith(token + "/") or text.startswith(token + os.sep):
             return os.path.join(value, text[len(token) + 1:])
     return text
+
+
+def resolve_file_path(path: str, config: Any) -> str:
+    """将相对路径解析为绝对路径（文件工具的写入/读取唯一口径）.
+
+    ``permission_gate`` 判定「是否受保护」时必须调用同一个函数，否则会出现
+    「判定一个路径、实际写另一个路径」的绕过。执行类工具（``code_run`` 的
+    ``script_path``）用的是更严格的 :func:`resolve_workspace_path`，两者语义
+    不同，不要混用。
+
+    Args:
+        path: 原始路径（支持 ``~`` 与 ``<project>``/``<workspace>`` 记号）.
+        config: Agent 配置（需要 ``workspace_dir`` 与 ``memory_dir``）.
+
+    Returns:
+        解析后的绝对路径。若 path 已是绝对路径则直接返回.
+    """
+
+    if not path:
+        return ""
+    path = expand_tool_path(path, config.workspace_dir)
+    path = os.path.expanduser(path)
+    if os.path.isabs(path):
+        return path
+    normalized = os.path.normpath(path)
+    parts = normalized.split(os.sep)
+    if parts and parts[0] == os.path.basename(os.path.normpath(config.memory_dir)):
+        return os.path.normpath(os.path.join(config.memory_dir, *parts[1:]))
+    return os.path.normpath(os.path.join(config.workspace_dir, path))
 
 
 def resolve_workspace_path(path: str, workspace_dir: str) -> str:

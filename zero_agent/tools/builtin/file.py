@@ -18,7 +18,7 @@ from zero_agent.core.config import AgentConfig
 from zero_agent.core.safety import write_denial
 from zero_agent.core.types import StepAction, StepOutcome
 from zero_agent.tools.registry import ToolRegistry
-from zero_agent.utils.files import expand_file_refs, expand_tool_path
+from zero_agent.utils.files import expand_file_refs, expand_tool_path, resolve_file_path
 from zero_agent.utils.text import smart_format
 
 
@@ -356,37 +356,6 @@ def register_file_tools(registry: ToolRegistry, config: AgentConfig) -> None:
         effects=("write",),
         write_path_keys=("path",),
     ))
-
-
-def resolve_file_path(path: str, config: AgentConfig) -> str:
-    """将相对路径解析为绝对路径.
-
-    这是文件工具写入目标的唯一口径：``permission_gate`` 判定「是否受保护」时
-    必须调用同一个函数，否则会出现「判定一个路径、实际写另一个路径」的绕过。
-    执行类工具（``code_run`` 的 ``script_path``）用的是更严格的
-    ``utils.files.resolve_workspace_path``，两者语义不同，不要混用。
-
-    Args:
-        path: 原始路径（支持 ``~`` 展开）.
-        config: Agent 配置.
-
-    Returns:
-        解析后的绝对路径。若 path 已是绝对路径则直接返回.
-    """
-    if not path:
-        return ""
-    # 提示词里用 ``<project>`` / ``<workspace>`` / ``<home>`` 这些可移植前缀，
-    # 工具侧必须能把它们还原成真实路径（``~`` 在 POSIX 下不是绝对路径，
-    # 不先展开会被当成 workspace 下的相对路径）。
-    path = expand_tool_path(path, config.workspace_dir)
-    path = os.path.expanduser(path)
-    if os.path.isabs(path):
-        return path
-    normalized = os.path.normpath(path)
-    parts = normalized.split(os.sep)
-    if parts and parts[0] == os.path.basename(os.path.normpath(config.memory_dir)):
-        return os.path.normpath(os.path.join(config.memory_dir, *parts[1:]))
-    return os.path.normpath(os.path.join(config.workspace_dir, path))
 
 
 def _is_under_dir(path: str, directory: str) -> bool:

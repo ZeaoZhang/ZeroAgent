@@ -30,14 +30,15 @@ core/agent.py           ←── ZeroAgent: 组装所有组件
         │
         ├── tools/             ←── 工具系统
         │   ├── registry.py    ←── ToolRegistry + ToolDefinition
-        │   └── builtin/       ←── code, file, memory, user, web
+        │   └── builtin/       ←── code, file, memory, user, utility, vision
         │
         ├── extensions/        ←── 扩展运行时（插件 / skill / MCP）
         │   ├── runtime.py     ←── 发现、加载、三类事件、注册归属
         │   ├── context.py     ←── 面向插件的稳定 API
         │   ├── events.py      ←── 通知 / 变换 / 门控契约
         │   └── builtin/       ←── permission_gate, skills_index, mcp_client,
-        │                           channels (IM 渠道), browser_tools, path_policy
+        │                           channels (IM 渠道), browser_tools (浏览器工具实现),
+        │                           path_policy
         │
         ├── memory/            ←── 记忆管理
         │   └── manager.py     ←── L0-L4 分层记忆

@@ -2173,7 +2173,7 @@ def _make_web_upload_handler(config: AgentConfig):
         _response: Any,
         _handler_obj: Any,
     ) -> Generator[str, None, dict | StepOutcome]:
-        from zero_agent.tools.builtin.file import resolve_file_path
+        from zero_agent.utils.files import resolve_file_path
 
         files = args.get("files") or []
         if isinstance(files, str):

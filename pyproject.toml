@@ -68,6 +68,7 @@ build-backend = "setuptools.build_meta"
 packages = [
     "zero_agent",
     "zero_agent.browser",
+    "zero_agent.extensions.builtin.browser_tools",
     "zero_agent.extensions.builtin.channels",
     "zero_agent.extensions.builtin.channels.providers",
     "zero_agent.extensions.builtin.channels.shared",

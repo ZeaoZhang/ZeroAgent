@@ -9,7 +9,7 @@ from zero_agent.core.handler import BaseHandler
 from zero_agent.llm.base import MockResponse
 from zero_agent.tools.registry import ToolRegistry
 
-from zero_agent.tools.builtin import web
+from zero_agent.extensions.builtin.browser_tools import web
 
 
 class FakeDriver:

@@ -357,6 +357,12 @@ def test_shared_bot_helpers_are_declared_as_a_package() -> None:
     assert "zero_agent.extensions.builtin.channels.shared" in packages
 
 
+def test_browser_tool_implementation_is_declared_as_a_package() -> None:
+    packages = _pyproject()["tool"]["setuptools"]["packages"]
+
+    assert "zero_agent.extensions.builtin.browser_tools" in packages
+
+
 def test_vendor_and_asset_files_ship_with_the_wheel() -> None:
     package_data = _pyproject()["tool"]["setuptools"]["package-data"]
 
@@ -458,7 +464,9 @@ def test_wheel_contains_runtime_modules_and_vendor_assets(tmp_path) -> None:
 
     for expected in (
         "zero_agent/extensions/builtin/channels/shared/continue_cmd.py",
+        "zero_agent/extensions/builtin/browser_tools/web.py",
         "zero_agent/frontends/desktop/static/vendor/katex/katex.min.js",
         "zero_agent/assets/user_profile.md",
     ):
         assert expected in names, expected
+    assert "zero_agent/tools/builtin/web.py" not in names

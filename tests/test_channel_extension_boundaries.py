@@ -7,8 +7,10 @@ The channels package documents two tiers:
 * providers, ``common`` and ``shared`` are adapters that may import the kernel
   (``core.*`` / ``runners.*``) but never the frontend or business tool layers.
 
-The browser extension is an activation shim over the core web toolset and must
-likewise never import the frontend layer.
+The browser extension owns its tool implementation and may use only the
+extension API (``extensions.*``), the tool registry, kernel config/types and
+shared utils.  It must never import ``zero_agent.tools.builtin.*`` (business
+tool implementations) or ``zero_agent.frontends.*``.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "zero_agent" / "extensions" / "builtin"
 CHANNELS = PACKAGE / "channels"
+BROWSER = PACKAGE / "browser_tools"
+FORBIDDEN_FOR_BROWSER = ("zero_agent.frontends", "zero_agent.tools.builtin")
 
 LIBRARY_MODULES = {
     "__init__",
@@ -87,7 +91,17 @@ def test_channels_boundary_modules_never_import_frontends_or_tools() -> None:
     assert violations == {}
 
 
-def test_browser_extension_does_not_reach_into_the_frontend() -> None:
-    path = PACKAGE / "browser_tools.py"
-    bad = [name for name in _imports(path) if name.startswith(FORBIDDEN_FOR_BROWSER)]
-    assert bad == []
+def test_browser_extension_owns_its_tools_without_business_layers() -> None:
+    violations: dict[str, list[str]] = {}
+    for path in sorted(BROWSER.glob("*.py")):
+        bad = [name for name in _imports(path) if name.startswith(FORBIDDEN_FOR_BROWSER)]
+        if bad:
+            violations[path.name] = bad
+    assert violations == {}
+
+
+def test_browser_tool_module_uses_the_extension_api_not_business_imports() -> None:
+    imports = _imports(BROWSER / "web.py")
+
+    assert "zero_agent.tools.registry" in imports
+    assert not any(name.startswith("zero_agent.tools.builtin") for name in imports)
