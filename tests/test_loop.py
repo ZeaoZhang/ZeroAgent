@@ -1199,6 +1199,53 @@ class TestAgentLoop:
         assert terminal.status is TerminalStatus.COMPLETED
         assert agent.calls == 0
 
+    def test_records_pending_messages_before_each_request(
+        self,
+        mock_handler: BaseHandler,
+    ) -> None:
+        """检查点必须拿到已构造、尚未入 history 的请求（与热更新解耦）."""
+        _set_open_contract(mock_handler)
+        _add_success_evidence(mock_handler)
+        client = _make_mock_client([
+            MockResponse(
+                content="",
+                tool_calls=[MockToolCall(
+                    function=MockFunction(
+                        name="echo", arguments='{"message":"step"}',
+                    ),
+                    id="call_step",
+                )],
+            ),
+            _complete_response("Final answer.", [1]),
+        ])
+
+        class Recorder:
+            def __init__(self) -> None:
+                self.notes: list[list[dict]] = []
+                self.clears = 0
+
+            def note_pending_messages(self, messages):
+                self.notes.append([dict(item) for item in messages])
+
+            def clear_pending_messages(self) -> None:
+                self.clears += 1
+
+        agent = Recorder()
+        loop = AgentLoop(
+            client=client,
+            handler=mock_handler,
+            tools_schema=[],
+            max_turns=5,
+            verbose=False,
+            agent=agent,
+        )
+
+        terminal = _exhaust(loop.run("system", "hello"))
+
+        assert terminal.status is TerminalStatus.COMPLETED
+        assert agent.notes[0][0]["content"] == "hello"
+        assert agent.clears == len(agent.notes)
+
 
 def test_effective_tools_schema_hides_vision_for_vision_client(mock_handler: BaseHandler) -> None:
     client = _make_mock_client([])

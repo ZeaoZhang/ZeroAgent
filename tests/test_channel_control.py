@@ -121,12 +121,13 @@ class _LiveProcess:
 
 
 def test_channel_status_includes_configuration_and_link(monkeypatch):
+    from zero_agent.extensions.builtin.channels import supervisor
     from zero_agent.frontends import desktop_commands
 
     monkeypatch.setattr(
-        desktop_commands,
-        "running_services",
-        lambda use_cache=True: {"bots/telegram_app.py": 321},
+        supervisor,
+        "running_channels",
+        lambda specs: {"bots/telegram_app.py": [321]},
     )
     monkeypatch.setattr(
         channel_control,
@@ -164,6 +165,7 @@ def test_start_channel_rejects_missing_configuration(monkeypatch):
 
 
 def test_start_channel_spawns_the_declared_entrypoint(monkeypatch):
+    from zero_agent.extensions.builtin.channels import supervisor
     from zero_agent.frontends import desktop_commands
 
     process = _LiveProcess()
@@ -178,17 +180,13 @@ def test_start_channel_spawns_the_declared_entrypoint(monkeypatch):
         "missing_configuration",
         lambda definition, keys=None: (),
     )
+    monkeypatch.setattr(supervisor, "running_channels", lambda specs: {})
     monkeypatch.setattr(
-        desktop_commands,
-        "running_services",
-        lambda use_cache=True: {},
-    )
-    monkeypatch.setattr(
-        desktop_commands.subprocess,
+        supervisor.subprocess,
         "Popen",
         lambda command, **kwargs: calls.append((command, kwargs)) or process,
     )
-    monkeypatch.setattr(desktop_commands.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(supervisor.time, "sleep", lambda _seconds: None)
 
     ok, message = desktop_commands.start_channel("telegram")
 
@@ -198,6 +196,7 @@ def test_start_channel_spawns_the_declared_entrypoint(monkeypatch):
 
 
 def test_channel_process_scan_uses_exact_script_and_keeps_duplicates(monkeypatch):
+    from zero_agent.extensions.builtin.channels import supervisor
     from zero_agent.frontends import desktop_commands
 
     class FakeProcess:
@@ -209,7 +208,7 @@ def test_channel_process_scan_uses_exact_script_and_keeps_duplicates(monkeypatch
             return self._cmdline
 
     script = str(
-        (desktop_commands._CHANNELS_DIR / "telegram_app.py").resolve()
+        supervisor.channel_script(channel_control.channel_definition("telegram"))
     )
     processes = [
         FakeProcess(101, [sys.executable, script]),
@@ -225,12 +224,13 @@ def test_channel_process_scan_uses_exact_script_and_keeps_duplicates(monkeypatch
     )()
     monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
 
-    assert desktop_commands._channel_processes() == {
+    assert supervisor.running_channels(channel_control.channel_definitions()) == {
         "bots/telegram_app.py": [101, 102, 105],
     }
 
 
 def test_stop_channel_terminates_all_verified_processes(monkeypatch):
+    from zero_agent.extensions.builtin.channels import supervisor
     from zero_agent.frontends import desktop_commands
 
     class FakeProcess:
@@ -256,7 +256,7 @@ def test_stop_channel_terminates_all_verified_processes(monkeypatch):
             self.terminated = True
 
     script = str(
-        (desktop_commands._CHANNELS_DIR / "telegram_app.py").resolve()
+        supervisor.channel_script(channel_control.channel_definition("telegram"))
     )
     processes = {
         pid: FakeProcess(pid, [sys.executable, script])
@@ -277,9 +277,9 @@ def test_stop_channel_terminates_all_verified_processes(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "psutil", FakePsutil)
     monkeypatch.setattr(
-        desktop_commands,
-        "_channel_processes",
-        lambda: {"bots/telegram_app.py": [201, 202]},
+        supervisor,
+        "running_channels",
+        lambda specs: {"bots/telegram_app.py": [201, 202]},
     )
 
     ok, message = desktop_commands.stop_channel("telegram")

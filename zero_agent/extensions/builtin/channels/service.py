@@ -183,12 +183,17 @@ def panel_service(
     }
 
 
-def register_services(runtime: Any, service: ChannelService = channel_service) -> None:
+def register_services(ctx: Any, service: ChannelService = channel_service) -> None:
     """把渠道服务与每个渠道的面板服务挂到 ``runtime.services``.
 
-    ``runtime.services`` 在扩展卸载时统一清空，因此这里不需要清理回调。
+    走 ``ctx.service`` 而不是直接写 ``runtime.services``：服务键归本扩展所有，
+    卸载时会随其它注册一起删除，不会留下陈旧对象。
+
+    Args:
+        ctx: 扩展上下文.
+        service: 渠道服务实例；默认是进程内共享的那个.
     """
 
-    runtime.services["channels"] = service
+    ctx.service("channels", service)
     for spec in service.specs:
-        runtime.services[f"ui:{spec.id}"] = panel_service(spec, service)
+        ctx.service(f"ui:{spec.id}", panel_service(spec, service))

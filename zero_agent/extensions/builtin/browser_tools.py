@@ -5,6 +5,11 @@ it adds a large amount of tool schema and depends on the optional ``[browser]``
 extra.  ZeroAgent installs this built-in capability extension when extensions
 are enabled and ``extensions.browser`` is not ``off``.
 
+This module is an *activation policy*, not a self-contained tool package: it
+imports the core web toolset (``zero_agent.tools.builtin.web``) and the optional
+browser runtime, and only decides whether to register them.  It must not import
+``zero_agent.frontends.*`` (enforced by ``tests/test_channel_extension_boundaries.py``).
+
 Modes:
     auto: register only when the browser runtime can be imported.
     on:   require the browser runtime, fail installation otherwise.

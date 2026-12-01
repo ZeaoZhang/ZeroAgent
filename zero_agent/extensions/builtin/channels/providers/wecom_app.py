@@ -385,7 +385,7 @@ if __name__ == "__main__":
         wecom_secret=SECRET,
         wecom_allowed_users=ALLOWED,
     )
-    redirect_log(__file__, "wecomapp.log", "WeCom", ALLOWED)
+    redirect_log("wecomapp.log", "WeCom", ALLOWED)
     _tprint("\n═══════════════════════════════════════════")
     _tprint("  企业微信 Agent  (长连接模式)")
     _tprint(f"  端口锁: {PORT} | 允许用户: {', '.join(sorted(ALLOWED))}")

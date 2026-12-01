@@ -202,6 +202,12 @@ class AgentLoop:
                 if transform is not None:
                     chat_kwargs["transform"] = transform
 
+                # 检查点需要知道「已构造、尚未入 history」的请求，否则热重启后
+                # 只能恢复历史、丢掉当前这一轮；与热更新解耦，每个 turn 都记。
+                note_pending = getattr(self._agent, "note_pending_messages", None)
+                if callable(note_pending):
+                    note_pending(messages)
+
                 response_gen = self.client.chat(
                     messages=messages,
                     tools=self._effective_tools_schema(),

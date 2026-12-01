@@ -385,7 +385,7 @@ def _load_config(args: argparse.Namespace) -> AgentConfig:
     else:
         config = load_default_config()
 
-    from zero_agent.extensions.builtin.channels.shared.continue_cmd import set_sessions_dir
+    from zero_agent.utils.session_paths import set_sessions_dir
     set_sessions_dir(os.path.abspath(config.sessions_dir))
 
     # 命令行覆盖

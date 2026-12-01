@@ -353,5 +353,5 @@ if __name__ == "__main__":
     require_runtime(runner, "DingTalk",
                     dingtalk_client_id=CLIENT_ID, dingtalk_client_secret=CLIENT_SECRET,
                     dingtalk_allowed_users=ALLOWED)
-    redirect_log(__file__, "dingtalkapp.log", "DingTalk", ALLOWED)
+    redirect_log("dingtalkapp.log", "DingTalk", ALLOWED)
     asyncio.run(DingTalkApp().start())

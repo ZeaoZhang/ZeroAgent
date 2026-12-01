@@ -597,5 +597,5 @@ if __name__ == "__main__":
         discord_bot_token=BOT_TOKEN,
         discord_allowed_users=ALLOWED,
     )
-    redirect_log(__file__, "dcapp.log", "Discord", ALLOWED)
+    redirect_log("dcapp.log", "Discord", ALLOWED)
     asyncio.run(DiscordApp().start())

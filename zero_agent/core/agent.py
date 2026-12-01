@@ -1449,7 +1449,7 @@ class ZeroAgent:
     # 安全类内置扩展：extensions.enabled=false 时仍然保留，避免“关插件顺手关掉安全门”
     _SAFETY_EXTENSIONS = ("permission_gate",)
     # 能力类内置扩展：只在启用扩展时安装
-    _CAPABILITY_EXTENSIONS = ("skills_index", "mcp_client")
+    _CAPABILITY_EXTENSIONS = ("skills_index", "mcp_client", "channels")
     # 可选能力扩展：默认不进入 with_builtins()，按配置加载
     _OPTIONAL_CAPABILITY_EXTENSIONS = ("browser_tools",)
     # 内部扩展：与外部插件共用同一运行时，始终安装（自身按配置 no-op）

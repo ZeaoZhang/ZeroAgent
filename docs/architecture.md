@@ -37,7 +37,7 @@ core/agent.py           ←── ZeroAgent: 组装所有组件
         │   ├── context.py     ←── 面向插件的稳定 API
         │   ├── events.py      ←── 通知 / 变换 / 门控契约
         │   └── builtin/       ←── permission_gate, skills_index, mcp_client,
-        │                           path_policy
+        │                           channels (IM 渠道), browser_tools, path_policy
         │
         ├── memory/            ←── 记忆管理
         │   └── manager.py     ←── L0-L4 分层记忆

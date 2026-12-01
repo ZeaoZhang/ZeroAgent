@@ -386,5 +386,5 @@ if __name__ == "__main__":
         qq_app_secret=APP_SECRET,
         qq_allowed_users=ALLOWED,
     )
-    redirect_log(__file__, "qqapp.log", "QQ", ALLOWED)
+    redirect_log("qqapp.log", "QQ", ALLOWED)
     asyncio.run(QQApp().start())

@@ -42,7 +42,7 @@ from __future__ import annotations
 import asyncio, contextlib, copy, hmac, importlib, ipaddress, json, os, re, secrets, shutil, signal, sqlite3, sys, urllib.parse, webbrowser
 import threading, time, traceback, uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from aiohttp import web, WSMsgType
@@ -2993,6 +2993,65 @@ async def model_profiles_handler(request):
     return json_ok({"profiles": manager.list_model_profiles()})
 
 
+def _active_zero_agent():
+    """Return the ZeroAgent behind the active session, if any."""
+
+    with manager.lock:
+        sessions = list(manager.sessions.values())
+        sess = manager.sessions.get(manager.active_session_id or "")
+        if sess is None and sessions:
+            sess = sessions[0]
+        runner = getattr(sess, "agent", None)
+    return getattr(runner, "_agent", runner)
+
+
+def extension_palette_entries(agent) -> list[dict]:
+    """Frontend-scoped extension commands, shaped like ``PALETTE_ENTRIES``."""
+
+    extensions = getattr(agent, "extensions", None)
+    iter_commands = getattr(extensions, "iter_commands", None)
+    if not callable(iter_commands):
+        return []
+    try:
+        specs = iter_commands(scope="frontend")
+    except Exception as exc:  # noqa: BLE001 - 扩展故障不得清空内置调色板
+        print(f"extension palette failed: {exc}", file=sys.stderr)
+        return []
+    return [
+        {
+            "cmd": f"/{spec.name}",
+            "argHint": getattr(spec, "arg_hint", "") or "",
+            "description": getattr(spec, "description", "") or "",
+        }
+        for spec in specs
+    ]
+
+
+def panel_declarations(agent) -> list[dict]:
+    """Serialized ``UiPanel`` declarations contributed by extensions."""
+
+    extensions = getattr(agent, "extensions", None)
+    ui_panels = getattr(extensions, "ui_panels", None)
+    if not callable(ui_panels):
+        return []
+    try:
+        panels = ui_panels()
+    except Exception as exc:  # noqa: BLE001 - 一个坏扩展不得让面板接口 500
+        print(f"extension panels failed: {exc}", file=sys.stderr)
+        return []
+    return [asdict(panel) for panel in panels]
+
+
+def panel_service(agent, panel_id: str) -> dict:
+    """Return ``services["ui:<id>"]`` or raise ``KeyError``."""
+
+    services = getattr(getattr(agent, "extensions", None), "services", None) or {}
+    service = services.get(f"ui:{panel_id}")
+    if not isinstance(service, dict):
+        raise KeyError(panel_id)
+    return service
+
+
 async def slash_commands_handler(request):
     try:
         from zero_agent.frontends.desktop_commands import PALETTE_ENTRIES, prompt_for
@@ -3007,10 +3066,77 @@ async def slash_commands_handler(request):
             "argHint": "",
             "description": "继续最近一个历史会话",
         })
+        known = {item["cmd"] for item in commands}
+        for item in extension_palette_entries(_active_zero_agent()):
+            if item["cmd"] not in known:
+                commands.append(item)
     except Exception as e:
         print(f"get slash commands failed: {e}", file=sys.stderr)
         commands = []
     return json_ok({"commands": commands})
+
+
+async def extension_panels_handler(request):
+    return json_ok({"ok": True, "panels": panel_declarations(_active_zero_agent())})
+
+
+async def extension_panel_get_handler(request):
+    panel_id = request.match_info.get("panel_id", "")
+    try:
+        service = panel_service(_active_zero_agent(), panel_id)
+    except KeyError:
+        return json_ok({"ok": False, "error": "unknown panel"}, status=404)
+    read = service.get("read")
+    if not callable(read):
+        return json_ok({"ok": False, "error": "panel is not readable"}, status=501)
+    try:
+        return json_ok({"ok": True, "panel": read()})
+    except Exception as exc:
+        return json_ok(
+            {"ok": False, "error": f"panel read failed: {type(exc).__name__}: {exc}"},
+            status=500,
+        )
+
+
+async def extension_panel_save_handler(request):
+    panel_id = request.match_info.get("panel_id", "")
+    try:
+        service = panel_service(_active_zero_agent(), panel_id)
+    except KeyError:
+        return json_ok({"ok": False, "error": "unknown panel"}, status=404)
+    write = service.get("write")
+    if not callable(write):
+        return json_ok({"ok": False, "error": "panel is not writable"}, status=501)
+    data = await read_json(request)
+    values = data.get("values")
+    if not isinstance(values, dict):
+        return json_ok({"ok": False, "error": "values must be an object"}, status=400)
+    try:
+        return json_ok({"ok": True, "panel": write(values)})
+    except Exception as exc:
+        return json_ok(
+            {"ok": False, "error": f"panel write failed: {type(exc).__name__}: {exc}"},
+            status=500,
+        )
+
+
+async def extension_panel_action_handler(request):
+    panel_id = request.match_info.get("panel_id", "")
+    action_name = request.match_info.get("action", "")
+    try:
+        service = panel_service(_active_zero_agent(), panel_id)
+    except KeyError:
+        return json_ok({"ok": False, "error": "unknown panel"}, status=404)
+    action = (service.get("actions") or {}).get(action_name)
+    if not callable(action):
+        return json_ok({"ok": False, "error": "unknown action"}, status=404)
+    try:
+        return json_ok({"ok": True, "result": action()})
+    except Exception as exc:
+        return json_ok(
+            {"ok": False, "error": f"panel action failed: {type(exc).__name__}: {exc}"},
+            status=500,
+        )
 
 
 async def slash_resolve_handler(request):
@@ -3644,6 +3770,13 @@ def create_app(
     app.router.add_get("/model-profiles", model_profiles_handler)
     app.router.add_get("/slash/commands", slash_commands_handler)
     app.router.add_post("/slash/resolve", slash_resolve_handler)
+    app.router.add_get("/extensions/panels", extension_panels_handler)
+    app.router.add_get("/extensions/panels/{panel_id}", extension_panel_get_handler)
+    app.router.add_post("/extensions/panels/{panel_id}", extension_panel_save_handler)
+    app.router.add_post(
+        "/extensions/panels/{panel_id}/actions/{action}",
+        extension_panel_action_handler,
+    )
     app.router.add_get("/scheduler", scheduler_status_handler)
     app.router.add_post("/scheduler/start", scheduler_start_handler)
     app.router.add_get("/history/sessions", history_sessions_handler)

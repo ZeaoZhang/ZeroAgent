@@ -140,11 +140,18 @@ def list_services() -> list[dict[str, Any]]:
     # Bot frontends (*_app.py)
     if _BOTS_DIR.is_dir():
         for p in sorted(_BOTS_DIR.glob("*_app.py")):
-            # 服务键沿用 "bots/<name>"，但实际入口在 channels/providers/ 下。
+            # 服务键沿用 "bots/<name>"，但实际入口在 channels/providers/ 下；
+            # match 列出进程命令行里可能出现的全部形式（脚本路径 / -m 模块名 /
+            # 旧服务键），否则 /scheduler 永远认为渠道没在运行。
             rel = f"bots/{p.name}"
             out.append({
                 "name": rel,
                 "cmd": [sys.executable, str(p.resolve())],
+                "match": (
+                    str(p.resolve()),
+                    f"zero_agent.extensions.builtin.channels.providers.{p.stem}",
+                    rel,
+                ),
                 "doc": _sniff_doc(p),
                 "kind": "bot",
             })
@@ -159,11 +166,15 @@ def list_services() -> list[dict[str, Any]]:
 def _match_service(cmdline: list[str], svc: dict[str, Any]) -> bool:
     """Does this OS process belong to `svc`?
 
-    For reflect tasks, match on the reflect/<name>.py path anywhere in cmdline.
-    For bot apps, match on bots/<name>.py.
+    Services may declare explicit ``match`` tokens (resolved script path,
+    ``-m`` module name, legacy service key). Without tokens we fall back to
+    matching the service name itself.
     """
     if not cmdline:
         return False
+    tokens = tuple(str(token) for token in (svc.get("match") or ()) if token)
+    if tokens:
+        return any(token in (arg or "") for token in tokens for arg in cmdline)
     name: str = svc["name"]  # e.g. 'reflect/scheduler.py' or 'bots/telegram_app.py'
     name_norm = name.replace("/", os.sep)
     return any(name_norm in (a or "") or name in (a or "") for a in cmdline)

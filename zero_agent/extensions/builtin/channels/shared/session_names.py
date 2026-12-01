@@ -14,8 +14,9 @@ import threading
 
 
 def _get_log_dir() -> str:
-    from zero_agent.extensions.builtin.channels.shared.continue_cmd import _sessions_dir
-    return _sessions_dir
+    from zero_agent.utils.session_paths import sessions_dir
+
+    return sessions_dir()
 
 
 def _get_reg_path() -> str:

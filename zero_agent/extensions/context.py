@@ -215,6 +215,22 @@ class ExtensionContext:
         self.runtime.register_ui_panel(self.name, panel)
         return panel
 
+    def service(self, key: str, value: Any) -> Any:
+        """登记一个进程内服务对象（例如面板的读写 handler）.
+
+        服务挂在 ``runtime.services[key]``，并由本扩展的归属跟踪：
+        扩展卸载时键会被删除，前端不会拿到已卸载扩展的陈旧对象。
+
+        Args:
+            key: 服务键，例如 ``channels`` 或 ``ui:wechat``.
+            value: 服务对象.
+
+        Returns:
+            传入的 ``value``，便于链式复用.
+        """
+        self.runtime.register_service(self.name, key, value)
+        return value
+
     # ---- 通知型扩展点 ---------------------------------------------------
 
     def on_agent_start(self, callback: Callable[..., None]) -> Callable[..., None]:

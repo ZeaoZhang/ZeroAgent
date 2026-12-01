@@ -357,11 +357,11 @@ class TestCommonHelpers:
 class TestContinueCmd:
     def test_default_sessions_dir_points_to_repo_workspace(self):
         from importlib import reload
-        import zero_agent.extensions.builtin.channels.shared.continue_cmd as continue_cmd
+        import zero_agent.utils.session_paths as session_paths
 
-        continue_cmd = reload(continue_cmd)
+        session_paths = reload(session_paths)
         root = Path(__file__).resolve().parents[1]
-        assert continue_cmd._sessions_dir == str(root / "workspace" / "sessions")
+        assert session_paths.sessions_dir() == str(root / "workspace" / "sessions")
 
     def test_pairs_empty(self):
         assert _pairs("") == []
@@ -442,8 +442,8 @@ class TestContinueCmd:
 
     def test_list_sessions_empty_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd._sessions_glob",
-                       os.path.join(tmp, "model_responses_*.txt")):
+            with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd._session_glob_pattern",
+                       lambda: os.path.join(tmp, "model_responses_*.txt")):
                 assert list_sessions() == []
     def test_list_sessions_counts_only_pairs_with_real_user_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -459,7 +459,10 @@ class TestContinueCmd:
                 "[{'type': 'text', 'text': 'answer'}]\n",
                 encoding="utf-8",
             )
-            with patch("zero_agent.extensions.builtin.channels.shared.continue_cmd._sessions_glob", str(path)):
+            with patch(
+                "zero_agent.extensions.builtin.channels.shared.continue_cmd._session_glob_pattern",
+                lambda: str(path),
+            ):
                 sessions = list_sessions()
 
         assert len(sessions) == 1

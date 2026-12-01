@@ -88,6 +88,7 @@ zero_agent/
 │       ├── permission_gate.py  # 写入需人类同意的策略
 │       ├── skills_index.py     # skill 发现与描述注入
 │       ├── mcp_client.py       # MCP 工具来源
+│       ├── channels/           # IM 渠道内置扩展（7 个 provider 子进程）
 │       └── browser_tools.py    # 可选浏览器工具包（extensions.browser 控制）
 │
 └── tools/                      # 工具仍注册进现有 ToolRegistry

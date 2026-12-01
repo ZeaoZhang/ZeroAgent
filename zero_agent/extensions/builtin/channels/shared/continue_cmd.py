@@ -8,11 +8,13 @@ import json
 import os
 import re
 import time
-from pathlib import Path
 
-_PROJECT_ROOT = str(Path(__file__).resolve().parents[5])
-_sessions_dir = os.path.join(_PROJECT_ROOT, "workspace", "sessions")
-_sessions_glob = os.path.join(_sessions_dir, "model_responses_*.txt")
+from zero_agent.utils.session_paths import (
+    sessions_dir as _session_dir_path,
+    sessions_glob as _session_glob_pattern,
+    set_sessions_dir,
+)
+
 _BLOCK_RE = re.compile(
     r"^=== (Prompt|Response) ===.*?\n(.*?)(?=^=== (?:Prompt|Response) ===|\Z)",
     re.DOTALL | re.MULTILINE,
@@ -23,17 +25,6 @@ _INJECT_MARKERS = (
     "### [WORKING MEMORY]", "[SYSTEM TIPS]", "[SYSTEM]", "[System]",
     "[DANGER]", "### [总结提炼经验]",
 )
-
-
-def set_sessions_dir(path: str) -> None:
-    """Override the sessions log directory at runtime.
-
-    Call this once during app initialization to point session history functions
-    at the directory configured in AgentConfig.sessions_dir.
-    """
-    global _sessions_dir, _sessions_glob
-    _sessions_dir = path
-    _sessions_glob = os.path.join(path, "model_responses_*.txt")
 
 
 def _rel_time(mtime: float) -> str:
@@ -204,7 +195,7 @@ def _parse_native_history(pairs: list) -> list | None:
 
 def list_sessions(exclude_pid: int | None = None) -> list:
     """Newest-first list of sessions containing real user prompts."""
-    files = glob.glob(_sessions_glob)
+    files = glob.glob(_session_glob_pattern())
     if exclude_pid is not None:
         tag = f"model_responses_{exclude_pid}.txt"
         files = [f for f in files if not f.endswith(tag)]
@@ -235,7 +226,7 @@ def format_list(sessions: list, limit: int = 20) -> str:
 
 def _snapshot_current_log(pid: int | None = None) -> str | None:
     """Persist current PID log as a standalone recoverable snapshot, then clear it."""
-    path = os.path.join(_sessions_dir, f"model_responses_{pid or os.getpid()}.txt")
+    path = os.path.join(_session_dir_path(), f"model_responses_{pid or os.getpid()}.txt")
     if not os.path.isfile(path):
         return None
     try:
@@ -245,11 +236,11 @@ def _snapshot_current_log(pid: int | None = None) -> str | None:
         return None
     if not _pairs(content):
         return None
-    os.makedirs(_sessions_dir, exist_ok=True)
+    os.makedirs(_session_dir_path(), exist_ok=True)
     pid_val = pid or os.getpid()
     stamp = time.strftime("%Y%m%d_%H%M%S")
     snapshot = os.path.join(
-        _sessions_dir,
+        _session_dir_path(),
         f"model_responses_snapshot_{pid_val}_{stamp}_{time.time_ns() % 1_000_000_000:09d}.txt",
     )
     with open(snapshot, "w", encoding="utf-8", errors="replace") as fh:
@@ -467,7 +458,7 @@ def _recent_context(my_pid: int, n: int = 5) -> str:
         格式化的 [RecentContext] 字符串，无并发会话时返回空字符串.
     """
     out: list[str] = []
-    for f in sorted(glob.glob(_sessions_glob), key=os.path.getmtime, reverse=True):
+    for f in sorted(glob.glob(_session_glob_pattern()), key=os.path.getmtime, reverse=True):
         m = re.search(r"model_responses_(\d+)", os.path.basename(f))
         if not m or m.group(1) == str(my_pid):
             continue

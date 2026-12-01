@@ -67,9 +67,9 @@ BOT_CONFIG_ENV = "ZA_BOT_CONFIG_PATH"
 
 def _restore_globs() -> tuple:
     """Return glob patterns for session log files from the configured sessions dir."""
-    from zero_agent.extensions.builtin.channels.shared.continue_cmd import _sessions_dir
-    d = _sessions_dir
-    return (os.path.join(d, "model_responses_*.txt"),)
+    from zero_agent.utils.session_paths import sessions_dir
+
+    return (os.path.join(sessions_dir(), "model_responses_*.txt"),)
 RESTORE_BLOCK_RE = re.compile(
     r"^=== (Prompt|Response) ===.*?\n(.*?)(?=^=== (?:Prompt|Response) ===|\Z)",
     re.DOTALL | re.MULTILINE,
@@ -517,11 +517,22 @@ def require_runtime(runner, label: str, **required) -> None:
 
 # —— 日志重定向 ——
 
-def redirect_log(script_file: str, log_name: str, label: str, allowed: set) -> None:
+# 渠道日志历史上落在 ``zero_agent/temp``（旧 ``bots/`` 布局时代）。provider 下沉
+# 后不能再按脚本目录层数推导，否则日志会漂到渠道包内部。
+_PACKAGE_TEMP_DIR = str(Path(__file__).resolve().parents[3] / "temp")
+
+
+def log_dir() -> str:
+    """Return the directory channel provider logs are written to."""
+
+    return _PACKAGE_TEMP_DIR
+
+
+def redirect_log(log_name: str, label: str, allowed: set) -> None:
     """将 stdout/stderr 重定向到日志文件."""
-    log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(script_file))), "temp")
-    os.makedirs(log_dir, exist_ok=True)
-    logf = open(os.path.join(log_dir, log_name), "a", encoding="utf-8", buffering=1)
+    log_dir_path = log_dir()
+    os.makedirs(log_dir_path, exist_ok=True)
+    logf = open(os.path.join(log_dir_path, log_name), "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = logf
     print(f"[NEW] {label} process starting, the above are history infos ...")
     print(f"[{label}] allow list: {allowed_label(allowed)}")
@@ -541,6 +552,44 @@ def load_keys() -> dict:
     from zero_agent.extensions.builtin.channels.config import load_keys as _load_keys
 
     return _load_keys()
+
+
+# —— 扩展命令分派 ——
+
+
+def handle_extension_channel_command(runner, cmd):
+    """执行匹配的 ``scope="channel"`` 扩展命令.
+
+    内置命令优先（调用方在全部内置分支之后才调用本函数），扩展只补充自己的
+    命令；命令表来自运行时，扩展卸载后自动消失。
+
+    Args:
+        runner: ``AgentRunner``；其 ``_agent`` 上挂着扩展运行时.
+        cmd: 用户输入的整条命令（含前导 ``/``）.
+
+    Returns:
+        命令回复文本；没有匹配的扩展命令时返回 ``None``.
+    """
+
+    agent = getattr(runner, "_agent", None)
+    extensions = getattr(agent, "extensions", None)
+    iter_commands = getattr(extensions, "iter_commands", None)
+    if not callable(iter_commands):
+        return None
+    parts = (cmd or "").split(maxsplit=1)
+    if not parts:
+        return None
+    op = parts[0].lstrip("/").lower()
+    args = parts[1] if len(parts) > 1 else ""
+    try:
+        specs = iter_commands(scope="channel")
+    except Exception:
+        return None
+    for spec in specs:
+        names = {spec.name.lower(), *(alias.lower() for alias in spec.aliases)}
+        if op in names:
+            return str(spec.handler(args, agent) or "")
+    return None
 
 
 # —— AgentBotMixin ——
@@ -673,6 +722,9 @@ class AgentBotMixin:
             return await self.send_text(chat_id, answer, **ctx)
         if op == "/review":
             return await self.run_agent(chat_id, cmd, **ctx)
+        extension_reply = handle_extension_channel_command(runner, cmd)
+        if extension_reply is not None:
+            return await self.send_text(chat_id, extension_reply, **ctx)
         return await self.send_text(chat_id, HELP_TEXT, **ctx)
 
     async def run_agent(self, chat_id, text, **ctx):

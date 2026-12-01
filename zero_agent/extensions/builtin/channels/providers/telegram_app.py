@@ -1115,7 +1115,7 @@ if __name__ == "__main__":
         tg_bot_token=_KEYS.get("tg_bot_token"),
         tg_allowed_users=ALLOWED,
     )
-    redirect_log(__file__, "tgapp.log", "Telegram", ALLOWED)
+    redirect_log("tgapp.log", "Telegram", ALLOWED)
     # AgentRunner 在首次 put_task() 时自动启动后台 worker
 
     proxy = _KEYS.get("proxy")

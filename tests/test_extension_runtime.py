@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -492,6 +493,50 @@ class TestRelease:
         assert runtime.collect_prompt_blocks() == []
         assert runtime.iter_commands() == []
         assert runtime.ui_panels() == []
+
+
+class TestChannelsBuiltinExtension:
+    """渠道扩展必须真的被安装，并且服务随卸载撤销."""
+
+    def test_channels_is_a_capability_builtin(self) -> None:
+        from zero_agent.core.agent import ZeroAgent
+
+        agent = ZeroAgent.__new__(ZeroAgent)
+        agent.config = SimpleNamespace(extensions_enabled=True, browser_tools="off")
+
+        targets = {name: path for name, path, _safety in agent._builtin_targets(True)}
+        assert targets["channels"] == "zero_agent.extensions.builtin.channels"
+
+        agent.config.extensions_enabled = False
+        disabled = {name for name, _path, _safety in agent._builtin_targets(False)}
+        assert "channels" not in disabled
+
+    def test_setup_registers_owned_services_and_teardown_clears_them(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        runtime = _runtime(tmp_path)
+        module = importlib.import_module("zero_agent.extensions.builtin.channels")
+
+        module.setup(ExtensionContext("channels", runtime))
+        runtime.track_owner("channels")
+
+        assert [panel.id for panel in runtime.ui_panels()] == [
+            "wechat",
+            "wecom",
+            "dingtalk",
+            "qq",
+            "feishu",
+            "telegram",
+            "discord",
+        ]
+        assert runtime.services["channels"].specs
+        assert "ui:telegram" in runtime.services
+
+        runtime.unload_owner("channels")
+
+        assert runtime.ui_panels() == []
+        assert runtime.services == {}
 
 
 class TestSkillsIndexCache:

@@ -246,6 +246,9 @@ class ExtensionRuntime:
         # 走 _purge_owner 统一撤销。
         self._commands: List[Tuple[str, CommandSpec]] = []
         self._ui_panels: List[Tuple[str, UiPanel]] = []
+        # services 的键也按 owner 归属；卸载插件时随之删除，避免残留指向
+        # 已卸载扩展的陈旧对象。
+        self._service_owners: Dict[str, str] = {}
         # 内置扩展（permission_gate 等）的归属；它们不经 load_all 加载，
         # 单独记录才能在 release() 时一并撤销
         self._builtin_owners: List[str] = []
@@ -570,6 +573,9 @@ class ExtensionRuntime:
         self._ui_panels = [
             item for item in self._ui_panels if item[0] != owner
         ]
+        for key in [key for key, key_owner in self._service_owners.items() if key_owner == owner]:
+            self.services.pop(key, None)
+            self._service_owners.pop(key, None)
         for event in list(self._notify):
             self._notify[event] = [
                 item for item in self._notify[event] if item[0] != owner
@@ -635,6 +641,7 @@ class ExtensionRuntime:
         self._ui_panels.clear()
         self._approvals.clear()
         self._scope_grants.clear()
+        self._service_owners.clear()
         self.services.clear()
         self.agent = None
 
@@ -711,6 +718,20 @@ class ExtensionRuntime:
         self._prompt_blocks.append((owner, name, factory))
 
     # ---- 命令与界面贡献 -------------------------------------------------
+
+    def register_service(self, owner: str, key: str, value: Any) -> None:
+        """登记一个由扩展提供的进程内服务对象.
+
+        与工具、命令一样按 owner 归属；``unload_owner`` / ``release`` 会删除
+        对应键，避免卸载后前端仍拿到旧扩展的对象。
+
+        Args:
+            owner: 插件名.
+            key: ``services`` 键（例如 ``channels`` 或 ``ui:wechat``）.
+            value: 服务对象，语义由扩展与前端约定.
+        """
+        self.services[key] = value
+        self._service_owners[key] = owner
 
     def register_command(self, owner: str, spec: CommandSpec) -> None:
         """登记一条插件 slash 命令.
