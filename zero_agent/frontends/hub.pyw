@@ -32,15 +32,18 @@ def discover_services():
                             '--reflect', 'zero_agent/reflect/' + f],
                 })
 
-    # Bot frontends — modules in zero_agent/bots/ (*_app.py)
-    bots_dir = os.path.join(BASE_DIR, 'zero_agent', 'bots')
-    if os.path.isdir(bots_dir):
-        for f in sorted(os.listdir(bots_dir)):
+    # Channel frontends — modules in the channels extension (*_app.py)
+    providers_dir = os.path.join(
+        BASE_DIR, 'zero_agent', 'extensions', 'builtin', 'channels', 'providers')
+    if os.path.isdir(providers_dir):
+        for f in sorted(os.listdir(providers_dir)):
             if f.endswith('_app.py') and not f.startswith('_'):
                 modname = f[:-3]  # drop .py
                 services.append({
+                    # 服务键沿用 "bots/<name>"，与 scheduler_cmd / desktop_commands 一致
                     'name': 'bots/' + f,
-                    'cmd': [sys.executable, '-m', 'zero_agent.bots.' + modname],
+                    'cmd': [sys.executable, '-m',
+                            'zero_agent.extensions.builtin.channels.providers.' + modname],
                 })
 
     return services
