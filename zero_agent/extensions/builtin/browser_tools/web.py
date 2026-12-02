@@ -1994,10 +1994,8 @@ def register_web_tools(registry: ToolRegistry, config: AgentConfig) -> None:
 def build_web_tools(config: AgentConfig) -> list:
     """Build browser tool definitions without registering them.
 
-    Browser control is an optional capability extension. ``with_builtins()`` no
-    longer registers these tools; the extension calls this builder and registers
-    the result through ``ExtensionRuntime.register_tool`` so ownership, release
-    and registry-rebuild replay keep working.
+    The browser extension registers these definitions through ``ctx.register_tool``
+    for ownership, unload, and registry rebuilds.
 
     Args:
         config: Agent 配置.

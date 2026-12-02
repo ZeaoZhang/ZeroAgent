@@ -214,7 +214,7 @@ CLI 退出、桌面端删除/重置会话时显式调用，进程退出时另有
 | 方法 | 语义 | 注册归属 |
 | --- | --- | --- |
 | `ctx.tool(...)` | 注册工具进 `ToolRegistry`；可声明 `effects / write_path_keys / execute_code_keys` | 插件 |
-| `ctx.register_tool(definition)` | 注册预构建 `ToolDefinition`（自定义/流式 handler）；与 `ctx.tool` 共用归属与回滚 | 插件 |
+| `ctx.register_tool(definition)` | 注册预构建 `ToolDefinition`，支持流式输出；与 `ctx.tool` 共用异常隔离、归属与回滚 | 插件 |
 | `ctx.on_agent_start / on_turn_start / on_turn_end / on_agent_end` | 通知型，返回值忽略 | 插件 |
 | `ctx.on_llm_before / on_llm_after` | 通知型，只观察请求/响应 | 插件 |
 | `ctx.on_tool_before / on_tool_after` | 通知型，只观察工具生命周期 | 插件 |
@@ -564,7 +564,7 @@ extensions:
 ### 阶段 5：生产硬化（✅ 已实现）
 
 - 安全门安装失败：`ZeroAgent` 构造抛 `ExtensionBootstrapError`，不再静默降级。
-- 扩展工具异常：`_wrap_tool` 捕获后返回 `status=error`，任务继续，证据记为 error。
+- 扩展工具隔离：`ctx.tool` 与 `ctx.register_tool` 的 handler 抛出普通异常时返回 `status=error`，保留已输出的进度。任务继续，相应证据记为 error。
 - `on_llm_request` 隔离：在 LLM session 组装请求后执行，只深拷贝当前轮消息，
   不写回 `history`；system prompt 只作用于本次 wire 请求。
 - 策略去工具名耦合：`ToolDefinition.effects / write_path_keys /

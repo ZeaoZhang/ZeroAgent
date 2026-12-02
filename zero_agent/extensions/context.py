@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, Callable, Dict, Generator, List, Optional
 
 from zero_agent.extensions.events import (
@@ -24,35 +25,18 @@ from zero_agent.extensions.events import (
     UiField,
     UiPanel,
 )
-from zero_agent.tools.registry import ToolDefinition
+from zero_agent.tools.registry import ToolDefinition, ToolHandler
 
 _logger = logging.getLogger("zero_agent.extensions")
 
 
-def _wrap_tool(fn: Callable[[Dict[str, Any]], Any], name: str) -> Callable[..., Generator]:
-    """把插件里 ``fn(args) -> Any`` 适配成 registry 需要的 generator handler.
+def _isolate_tool_errors(handler: ToolHandler, name: str) -> ToolHandler:
+    """Convert extension exceptions to tool results while preserving the stream."""
 
-    扩展工具异常必须隔离：插件代码抛错时返回结构化的 error 结果，让模型
-    看到失败并换策略，而不是让异常冒到 AgentLoop 把整个任务判为 FAILED。
-    不用 except BaseException，保留 KeyboardInterrupt/SystemExit 的语义。
-
-    Args:
-        fn: 插件提供的工具函数，接受参数字典并返回结果.
-        name: 工具名称，用于状态提示.
-
-    Returns:
-        符合 ``ToolHandler`` 签名的 generator 函数.
-    """
-
-    def handler(
-        args: Dict[str, Any],
-        _response: Any,
-        _handler: Any,
-    ) -> Generator[str, None, Any]:
-        yield f"[{name}] running ...\n"
+    def isolated(args: Dict[str, Any], response: Any, context: Any) -> Generator[str, None, Any]:
         try:
-            return fn(args)
-        except Exception as exc:  # noqa: BLE001 - 插件失败不得中止任务
+            return (yield from handler(args, response, context))
+        except Exception as exc:
             _logger.exception("扩展工具 %s 执行失败", name)
             return {
                 "status": "error",
@@ -60,7 +44,7 @@ def _wrap_tool(fn: Callable[[Dict[str, Any]], Any], name: str) -> Callable[..., 
                 "exception": exc.__class__.__name__,
             }
 
-    return handler
+    return isolated
 
 
 class ExtensionContext:
@@ -86,13 +70,9 @@ class ExtensionContext:
     def register_tool(self, definition: ToolDefinition) -> ToolDefinition:
         """注册一个预构建的 :class:`ToolDefinition`.
 
-        ``ctx.tool(...)`` 面向“``fn(args) -> Any``”的简单插件；需要自定义
-        ``ToolHandler``（流式进度、多参 handler、条件 schema）的扩展用这个方法。
-        两者共用同一套 owner 归属：卸载扩展时工具被撤销，registry 重建后由
-        运行时重放。
-
-        与装饰器形式的差异：handler 的异常不会在这里被吞掉，定义方需要自己
-        返回结构化错误（web 工具集就是这么做的）。
+        支持完整的 ``ToolHandler``，包括流式进度和最终结果。与 ``ctx.tool``
+        共用异常隔离、归属、卸载回滚和注册表重建重放。普通异常转为结构化
+        工具错误，已输出的进度会保留。
 
         Args:
             definition: 已构建的工具定义.
@@ -100,7 +80,10 @@ class ExtensionContext:
         Returns:
             传入的 ``definition``，便于链式复用.
         """
-        self.runtime.register_tool(self.name, definition)
+        registered = replace(
+            definition, handler=_isolate_tool_errors(definition.handler, definition.name),
+        )
+        self.runtime.register_tool(self.name, registered)
         return definition
 
     def tool(
@@ -137,11 +120,15 @@ class ExtensionContext:
         """
 
         def decorator(fn: Callable[[Dict[str, Any]], Any]) -> Callable[[Dict[str, Any]], Any]:
+            def handler(args: Dict[str, Any], _response: Any, _context: Any) -> Generator[str, None, Any]:
+                yield f"[{name}] running ...\n"
+                return fn(args)
+
             definition = ToolDefinition(
                 name=name,
                 description=description,
                 parameters=parameters or {"type": "object", "properties": {}},
-                handler=_wrap_tool(fn, name),
+                handler=_isolate_tool_errors(handler, name),
                 category=category,
                 promotes_task_state=promotes_task_state,
                 evidence_kind=evidence_kind,  # type: ignore[arg-type]

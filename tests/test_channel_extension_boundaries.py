@@ -23,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "zero_agent" / "extensions" / "builtin"
 CHANNELS = PACKAGE / "channels"
 BROWSER = PACKAGE / "browser_tools"
-FORBIDDEN_FOR_BROWSER = ("zero_agent.frontends", "zero_agent.tools.builtin")
 
 LIBRARY_MODULES = {
     "__init__",
@@ -42,7 +41,7 @@ ALLOWED_LIBRARY_PREFIXES = (
 )
 ALLOWED_LIBRARY_THIRD_PARTY = {"yaml", "psutil"}
 FORBIDDEN_FOR_CHANNELS = ("zero_agent.frontends", "zero_agent.tools")
-FORBIDDEN_FOR_BROWSER = ("zero_agent.frontends",)
+FORBIDDEN_FOR_BROWSER = ("zero_agent.frontends", "zero_agent.tools.builtin")
 
 
 def _imports(path: Path) -> list[str]:
@@ -53,6 +52,7 @@ def _imports(path: Path) -> list[str]:
             modules.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             modules.append(node.module)
+            modules.extend(f"{node.module}.{alias.name}" for alias in node.names)
     return modules
 
 
@@ -93,15 +93,8 @@ def test_channels_boundary_modules_never_import_frontends_or_tools() -> None:
 
 def test_browser_extension_owns_its_tools_without_business_layers() -> None:
     violations: dict[str, list[str]] = {}
-    for path in sorted(BROWSER.glob("*.py")):
+    for path in sorted(BROWSER.rglob("*.py")):
         bad = [name for name in _imports(path) if name.startswith(FORBIDDEN_FOR_BROWSER)]
         if bad:
             violations[path.name] = bad
     assert violations == {}
-
-
-def test_browser_tool_module_uses_the_extension_api_not_business_imports() -> None:
-    imports = _imports(BROWSER / "web.py")
-
-    assert "zero_agent.tools.registry" in imports
-    assert not any(name.startswith("zero_agent.tools.builtin") for name in imports)

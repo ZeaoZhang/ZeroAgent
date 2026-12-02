@@ -47,7 +47,7 @@ pytest tests/ -v
 `code_run(inline_eval=True)` 与直接改 `_done_hooks`）；新增或删除默认工具必须同时更新本节与
 `tests/test_registry.py`。
 
-`web_*` 浏览器工具属于可选能力扩展 `zero_agent/extensions/builtin/browser_tools.py`，由 `extensions.browser` 控制，不要重新放回 `with_builtins()`。`search_web`、`vision`、`memory_plot`、`send_im` 属于 ZeroAgent 可选/实验性扩展模块。
+`web_*` 浏览器工具由可选能力扩展 [`browser_tools/`](zero_agent/extensions/builtin/browser_tools/) 实现和注册，受 `extensions.browser` 控制，不要重新放回 `with_builtins()`。`search_web`、`vision`、`memory_plot`、`send_im` 属于 ZeroAgent 可选/实验性扩展模块。
 
 ## 项目结构
 

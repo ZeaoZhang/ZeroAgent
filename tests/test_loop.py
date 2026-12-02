@@ -6,7 +6,9 @@ Uses mock LLM client to test the loop flow without real API calls.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Generator
 
 import pytest
 
@@ -1268,6 +1270,56 @@ def test_effective_tools_schema_hides_vision_for_vision_client(mock_handler: Bas
         "vision",
         "echo",
     ]
+
+
+def test_prebuilt_tool_can_fail_after_streaming_and_loop_continues(
+    tmp_path: Path, mock_handler: BaseHandler,
+) -> None:
+    _set_open_contract(mock_handler)
+
+    def stream_read(
+        args: dict, _response: Any, _handler: BaseHandler,
+    ) -> Generator[str, None, StepOutcome]:
+        yield "Reading sample\n"
+        if args.get("fail"):
+            raise RuntimeError("sample unavailable")
+        return StepOutcome({"status": "success", "content": "sample text"})
+
+    runtime = ExtensionRuntime(registry=mock_handler.registry, home=tmp_path)
+    ExtensionContext("sample", runtime).register_tool(ToolDefinition(
+        name="stream_read",
+        description="Read a sample",
+        parameters={"type": "object", "properties": {"fail": {"type": "boolean"}}},
+        handler=stream_read,
+        evidence_kind="read",
+        effects=("read",),
+    ))
+    client = _make_mock_client([
+        MockResponse(tool_calls=[MockToolCall(
+            function=MockFunction(name="stream_read", arguments='{"fail":true}'),
+            id="call_failed_read",
+        )]),
+        MockResponse(tool_calls=[MockToolCall(
+            function=MockFunction(name="stream_read", arguments="{}"),
+            id="call_successful_read",
+        )]),
+        _complete_response("sample text", [2]),
+    ])
+    loop = AgentLoop(
+        client=client,
+        handler=mock_handler,
+        tools_schema=mock_handler.registry.generate_openai_schema(),
+        max_turns=3,
+        verbose=True,
+    )
+
+    chunks, terminal = _drain(loop.run("system", "Read a sample"))
+
+    assert terminal.status is TerminalStatus.COMPLETED
+    assert "Reading sample\n" in chunks
+    assert [record.status for record in mock_handler.evidence_ledger.records] == ["error", "success"]
+    assert "sample unavailable" in str(client.message_snapshots[1])
+    assert "sample text" in str(client.message_snapshots[2])
 
 
 def test_tool_attachment_is_added_to_next_user_message(

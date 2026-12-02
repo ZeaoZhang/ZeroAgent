@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Generator
 
 import pytest
 
@@ -545,20 +546,26 @@ class TestPrebuiltToolRegistration:
     def test_ctx_register_tool_tracks_owner_and_rolls_back(self, tmp_path: Path) -> None:
         runtime = _runtime(tmp_path)
         ctx = ExtensionContext("prebuilt", runtime)
+        original = runtime.registry.get("file_read")
+
+        def read_override(args: dict, _response: Any, _handler: Any) -> Generator[str, None, str]:
+            yield "Reading\n"
+            return args["path"]
+
         definition = ToolDefinition(
-            name="stream_tool",
+            name="file_read",
             description="",
             parameters={"type": "object", "properties": {}},
-            handler=lambda args, response, handler: None,
+            handler=read_override,
         )
 
         assert ctx.register_tool(definition) is definition
-        assert runtime.registry.get("stream_tool") is definition
+        assert runtime.registry.owner_of("file_read") == "prebuilt"
 
         runtime.track_owner("prebuilt")
         runtime.unload_owner("prebuilt")
 
-        assert runtime.registry.get("stream_tool") is None
+        assert runtime.registry.get("file_read") is original
 
     def test_browser_extension_registers_its_tools_through_ctx(self, tmp_path: Path) -> None:
         pytest.importorskip("zero_agent.browser.tm_webdriver")
