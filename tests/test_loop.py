@@ -1280,9 +1280,10 @@ def test_prebuilt_tool_can_fail_after_streaming_and_loop_continues(
     def stream_read(
         args: dict, _response: Any, _handler: BaseHandler,
     ) -> Generator[str, None, StepOutcome]:
-        yield "Reading sample\n"
         if args.get("fail"):
+            yield "Reading unavailable sample\n"
             raise RuntimeError("sample unavailable")
+        yield "Reading available sample\n"
         return StepOutcome({"status": "success", "content": "sample text"})
 
     runtime = ExtensionRuntime(registry=mock_handler.registry, home=tmp_path)
@@ -1316,7 +1317,8 @@ def test_prebuilt_tool_can_fail_after_streaming_and_loop_continues(
     chunks, terminal = _drain(loop.run("system", "Read a sample"))
 
     assert terminal.status is TerminalStatus.COMPLETED
-    assert "Reading sample\n" in chunks
+    assert "Reading unavailable sample\n" in chunks
+    assert "Reading available sample\n" in chunks
     assert [record.status for record in mock_handler.evidence_ledger.records] == ["error", "success"]
     assert "sample unavailable" in str(client.message_snapshots[1])
     assert "sample text" in str(client.message_snapshots[2])
