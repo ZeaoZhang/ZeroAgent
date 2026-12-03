@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from zero_agent.core.config import AgentConfig, LLMBackendConfig
-from zero_agent.memory.manager import MemoryManager
+from zero_agent.memory.manager import MemoryManager, ProfileConflict
+from zero_agent.memory.preferences import (
+    PreferenceConflict,
+    PreferenceNotFound,
+)
 from zero_agent.tools.registry import ToolRegistry
 
 
@@ -251,3 +256,279 @@ def test_shipped_seed_hashes_cover_migrated_sops() -> None:
     assert "fb8a38b1cf5c10a10d937783139ef493a4f252092f08edc0564deac23fc668e0" in (
         manager_module._LEGACY_SEED_SHA256["memory_management_sop.md"]
     )
+
+
+# ─── scoped preferences ────────────────────────────────────────────────────
+
+def _resolved(manager: MemoryManager, project_id: str, task_kind: str) -> dict:
+    return {
+        pref.key: pref.value
+        for pref in manager.resolve_preferences(project_id, task_kind)
+    }
+
+
+def test_project_task_override_is_isolated_from_other_projects_and_tasks(
+    tmp_path,
+) -> None:
+    manager = _manager(tmp_path)
+    manager.set_preference(
+        scope="global", key="weekly_report.group_by", value="person",
+    )
+    manager.set_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key="weekly_report.group_by",
+        value="risk",
+    )
+
+    assert _resolved(manager, "A", "weekly_report")["weekly_report.group_by"] == "risk"
+    assert _resolved(manager, "B", "weekly_report")["weekly_report.group_by"] == "person"
+    # Project A's other documents keep the global rule.
+    assert _resolved(manager, "A", "status_report")["weekly_report.group_by"] == "person"
+
+
+def test_precedence_is_project_task_then_project_then_task_then_global(
+    tmp_path,
+) -> None:
+    manager = _manager(tmp_path)
+    key = "weekly_report.group_by"
+    manager.set_preference(scope="global", key=key, value="global")
+    manager.set_preference(
+        scope="task", task_kind="weekly_report", key=key, value="task",
+    )
+    assert _resolved(manager, "A", "weekly_report")[key] == "task"
+    manager.set_preference(
+        scope="project", project_id="A", key=key, value="project",
+    )
+    assert _resolved(manager, "A", "weekly_report")[key] == "project"
+    manager.set_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key=key,
+        value="project_task",
+    )
+    assert _resolved(manager, "A", "weekly_report")[key] == "project_task"
+
+
+def test_withdrawing_exception_restores_global_rule(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    key = "weekly_report.group_by"
+    manager.set_preference(scope="global", key=key, value="person")
+    created = manager.set_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key=key,
+        value="risk",
+    )
+
+    manager.withdraw_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key=key,
+        expected_revision=created.revision,
+    )
+
+    assert _resolved(manager, "A", "weekly_report")[key] == "person"
+    with pytest.raises(PreferenceNotFound):
+        manager.withdraw_preference(
+            scope="project_task",
+            project_id="A",
+            task_kind="weekly_report",
+            key=key,
+        )
+
+
+def test_long_legacy_profile_does_not_hide_scoped_rule(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    manager.write_user_profile(
+        "# User Profile\n\n## Preferences\n"
+        + "- legacy filler\n" * 500
+        + "\nTAIL-MARKER\n"
+    )
+    manager.set_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key="weekly_report.group_by",
+        value="risk",
+    )
+
+    context = manager.get_global_memory_context("A", "weekly_report")
+
+    assert "[Scoped Preferences] (effective for this task)" in context
+    assert "weekly_report.group_by = risk" in context
+    assert context.index("[Scoped Preferences]") < context.index("[User Profile]")
+    assert "TAIL-MARKER" not in context  # legacy text still truncated as before
+
+
+def test_scoped_preferences_persist_across_reopen(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    manager.set_preference(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        key="weekly_report.group_by",
+        value="risk",
+    )
+
+    reopened = MemoryManager(
+        memory_dir=str(tmp_path / "mem"),
+        workspace_dir=str(tmp_path / "ws"),
+    )
+    reopened.init_memory()
+
+    rules = reopened.list_preferences()
+    assert len(rules) == 1
+    assert rules[0].value == "risk"
+    assert rules[0].scope_token == "project:A+task:weekly_report"
+
+
+def test_stale_preference_revision_conflicts_even_after_delete_recreate(
+    tmp_path,
+) -> None:
+    manager = _manager(tmp_path)
+    key = "weekly_report.group_by"
+    first = manager.set_preference(
+        scope="project", project_id="A", key=key, value="person",
+        expected_revision=0,
+    )
+    with pytest.raises(PreferenceConflict):
+        manager.set_preference(
+            scope="project", project_id="A", key=key, value="risk",
+            expected_revision=0,
+        )
+
+    manager.withdraw_preference(
+        scope="project", project_id="A", key=key,
+        expected_revision=first.revision,
+    )
+    recreated = manager.set_preference(
+        scope="project", project_id="A", key=key, value="risk",
+        expected_revision=0,
+    )
+    assert recreated.revision > first.revision
+    # The old client still holds the first revision; it must not delete the
+    # recreated rule.
+    with pytest.raises(PreferenceConflict):
+        manager.withdraw_preference(
+            scope="project", project_id="A", key=key,
+            expected_revision=first.revision,
+        )
+    assert _resolved(manager, "A", "weekly_report")[key] == "risk"
+
+
+def test_profile_revision_detects_concurrent_and_delete_recreate_writes(
+    tmp_path,
+) -> None:
+    manager = _manager(tmp_path)
+    manager.write_user_profile("# User Profile\n\n## Preferences\n- 咖啡\n")
+    stale_revision = manager.profile_revision()
+
+    manager.write_user_profile("# User Profile\n\n## Preferences\n- 茶\n")
+    with pytest.raises(ProfileConflict):
+        manager.save_user_profile(
+            "# User Profile\n\n## Preferences\n- 咖啡\n", stale_revision,
+        )
+    assert "- 茶" in manager.read_user_profile()
+
+    # Delete then recreate the byte-identical text: the monotonic sequence
+    # still changes the revision, so the old editor cannot overwrite.
+    manager.write_user_profile("")
+    manager.write_user_profile("# User Profile\n\n## Preferences\n- 咖啡\n")
+    assert manager.profile_revision() != stale_revision
+    with pytest.raises(ProfileConflict):
+        manager.save_user_profile(
+            "# User Profile\n\n## Preferences\n- 覆盖\n", stale_revision,
+        )
+
+
+def test_memory_profile_tool_set_withdraw_scoped(tmp_path) -> None:
+    registry = ToolRegistry.with_builtins(_config(tmp_path))
+    tool = registry.get("memory_profile")
+    handler = SimpleNamespace(
+        task_contract=SimpleNamespace(
+            project_id="A", task_kind="weekly_report", task_id="t1",
+        ),
+        parent=None,
+    )
+
+    def run(args):
+        gen = tool.handler(args, None, handler)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+
+    def run_without_handler(args):
+        gen = tool.handler(args, None, None)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+
+    assert run_without_handler({
+        "action": "set", "scope": "global",
+        "key": "weekly_report.group_by", "value": "person",
+    })["status"] == "success"
+    created = run({
+        "action": "set", "scope": "project_task",
+        "key": "weekly_report.group_by", "value": "risk",
+    })
+    assert created["status"] == "success"
+    assert created["preference"]["scope_token"] == (
+        "project:A+task:weekly_report"
+    )
+    assert created["preference"]["source"] == "agent:t1"
+
+    listed = run({"action": "list"})
+    assert listed["status"] == "success"
+    assert listed["effective"][0]["value"] == "risk"
+
+    stale = run({
+        "action": "set", "scope": "project_task",
+        "key": "weekly_report.group_by", "value": "person",
+        "expected_revision": created["preference"]["revision"] + 1,
+    })
+    assert stale["status"] == "error"
+    assert "preference conflict" in stale["msg"]
+
+    withdrawn = run({
+        "action": "withdraw", "scope": "project_task",
+        "key": "weekly_report.group_by",
+        "expected_revision": created["preference"]["revision"],
+    })
+    assert withdrawn["status"] == "success"
+    assert run({"action": "list"})["effective"][0]["value"] == "person"
+
+
+def test_memory_profile_tool_validates_scope_and_key(tmp_path) -> None:
+    tool = ToolRegistry.with_builtins(_config(tmp_path)).get("memory_profile")
+
+    def run(args):
+        gen = tool.handler(args, None, None)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+
+    assert run({"action": "set"}) == {
+        "status": "error", "msg": "key is required",
+    }
+    assert run({
+        "action": "set", "key": "k", "value": "v", "scope": "project",
+    })["status"] == "error"
+    message = run({
+        "action": "set", "key": "k", "value": "v", "scope": "project",
+    })["msg"]
+    assert "project_id" in message
+    assert run({
+        "action": "withdraw", "scope": "project_task",
+        "project_id": "A", "task_kind": "weekly_report", "key": "missing",
+    })["status"] == "error"

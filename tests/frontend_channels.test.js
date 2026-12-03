@@ -105,11 +105,43 @@ async function adapterTests() {
   assert.equal(calls[0].url, 'http://127.0.0.1:14168/memory/profile');
   assert.equal(calls[0].init.method, undefined);
 
-  await windowObj.zeroAgent.rpc('memory/profile/save', { profile: '- 喜欢黑咖啡' });
+  await windowObj.zeroAgent.rpc('memory/profile/save', {
+    profile: '- 喜欢黑咖啡', expected_revision: 'rev-1',
+  });
   assert.equal(calls[1].url, 'http://127.0.0.1:14168/memory/profile');
   assert.equal(calls[1].init.method, 'POST');
-  assert.deepEqual(JSON.parse(calls[1].init.body), { profile: '- 喜欢黑咖啡' });
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    profile: '- 喜欢黑咖啡', expected_revision: 'rev-1',
+  });
 
+  await windowObj.zeroAgent.rpc('memory/preferences/get', {});
+  assert.equal(calls[2].url, 'http://127.0.0.1:14168/memory/preferences');
+  await windowObj.zeroAgent.rpc('memory/preferences/set', {
+    scope: 'project_task',
+    project_id: 'A',
+    task_kind: 'weekly_report',
+    key: 'weekly_report.group_by',
+    value: 'risk',
+    expected_revision: 0,
+  });
+  assert.equal(calls[3].url, 'http://127.0.0.1:14168/memory/preferences/set');
+  assert.deepEqual(JSON.parse(calls[3].init.body), {
+    scope: 'project_task',
+    project_id: 'A',
+    task_kind: 'weekly_report',
+    key: 'weekly_report.group_by',
+    value: 'risk',
+    expected_revision: 0,
+  });
+  await windowObj.zeroAgent.rpc('memory/preferences/withdraw', {
+    scope: 'project_task',
+    project_id: 'A',
+    task_kind: 'weekly_report',
+    key: 'weekly_report.group_by',
+    expected_revision: 3,
+  });
+  assert.equal(calls[4].url, 'http://127.0.0.1:14168/memory/preferences/withdraw');
+  assert.equal(JSON.parse(calls[4].init.body).expected_revision, 3);
 }
 
 class FakeClassList {
@@ -213,11 +245,20 @@ function makeAppContext() {
     'memory-profile-input',
     'memory-settings-error',
     'memory-settings-save',
+    'memory-preferences-list',
+    'memory-preference-scope',
+    'memory-preference-project',
+    'memory-preference-task',
+    'memory-preference-key',
+    'memory-preference-value',
+    'memory-preference-add',
   ]) {
     elements.set(id, new FakeElement('div'));
   }
   elements.set('memory-profile-input', new FakeElement('textarea'));
   elements.set('memory-settings-save', new FakeElement('button'));
+  elements.set('memory-preference-scope', new FakeElement('select'));
+  elements.set('memory-preference-add', new FakeElement('button'));
   const context = {
     console,
     Date,
@@ -582,7 +623,20 @@ memorySettingsBtn = document.getElementById('memory-settings-btn');
 memoryProfileInput = document.getElementById('memory-profile-input');
 memorySettingsError = document.getElementById('memory-settings-error');
 memorySettingsSaveBtn = document.getElementById('memory-settings-save');
-globalThis.__memoryExports = { openMemorySettings, closeMemorySettings, saveMemoryProfile };
+memoryPreferencesListEl = document.getElementById('memory-preferences-list');
+memoryPreferenceScopeEl = document.getElementById('memory-preference-scope');
+memoryPreferenceProjectEl = document.getElementById('memory-preference-project');
+memoryPreferenceTaskEl = document.getElementById('memory-preference-task');
+memoryPreferenceKeyEl = document.getElementById('memory-preference-key');
+memoryPreferenceValueEl = document.getElementById('memory-preference-value');
+memoryPreferenceAddBtn = document.getElementById('memory-preference-add');
+globalThis.__memoryExports = {
+  openMemorySettings,
+  closeMemorySettings,
+  saveMemoryProfile,
+  addMemoryPreference,
+  withdrawMemoryPreference,
+};
 `, context, { filename: appPath });
 
   const t = context.__memoryExports;
@@ -590,50 +644,138 @@ globalThis.__memoryExports = { openMemorySettings, closeMemorySettings, saveMemo
   const input = elements.get('memory-profile-input');
   const saveBtn = elements.get('memory-settings-save');
   const errorEl = elements.get('memory-settings-error');
+  const listEl = elements.get('memory-preferences-list');
   const calls = [];
-  let pending = null;
+  const pending = [];
   context.window.zeroAgent = {
     rpc: (method, params) => new Promise((resolve, reject) => {
       calls.push({ method, params });
-      pending = { resolve, reject };
+      pending.push({ method, params, resolve, reject });
     }),
   };
+
+  function takeCall(method) {
+    const index = pending.findIndex((call) => call.method === method);
+    assert.ok(index >= 0, `missing pending call: ${method}`);
+    return pending.splice(index, 1)[0];
+  }
+
+  async function waitForCall(method) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const index = pending.findIndex((call) => call.method === method);
+      if (index >= 0) return pending.splice(index, 1)[0];
+      await Promise.resolve();
+    }
+    throw new Error(`timed out waiting for ${method}`);
+  }
 
   // 1. Save stays disabled until the profile actually loaded.
   const opening = t.openMemorySettings();
   assert.equal(saveBtn.disabled, true);
   await t.saveMemoryProfile();
-  assert.equal(calls.length, 1, 'save must not be sent before a successful load');
-  assert.equal(calls[0].method, 'memory/profile/get');
-  pending.resolve({ profile: '- 喜欢黑咖啡' });
+  assert.equal(
+    calls.filter((call) => call.method === 'memory/profile/save').length,
+    0,
+    'save must not be sent before a successful load',
+  );
+  assert.equal(calls.filter((call) => call.method === 'memory/profile/get').length, 1);
+  assert.equal(calls.filter((call) => call.method === 'memory/preferences/get').length, 1);
+  takeCall('memory/profile/get').resolve({
+    profile: '- 喜欢黑咖啡', revision: 'rev-1', preferences: [],
+  });
+  takeCall('memory/preferences/get').resolve({ preferences: [] });
   await opening;
   assert.equal(input.value, '- 喜欢黑咖啡');
   assert.equal(saveBtn.disabled, false);
 
-  // 2. After a successful load, saving sends the current textarea content.
+  // 2. Saving sends the loaded revision so a stale editor cannot clobber.
   const saving = t.saveMemoryProfile();
-  assert.equal(calls[1].method, 'memory/profile/save');
-  assert.equal(calls[1].params.profile, '- 喜欢黑咖啡');
-  pending.resolve({ ok: true });
+  const saveCall = takeCall('memory/profile/save');
+  assert.equal(saveCall.params.profile, '- 喜欢黑咖啡');
+  assert.equal(saveCall.params.expected_revision, 'rev-1');
+  saveCall.resolve({ ok: true, revision: 'rev-2' });
   await saving;
 
   // 3. A failed load keeps save disabled and surfaces the error.
   const failing = t.openMemorySettings();
-  pending.reject(Object.assign(new Error('boom'), { status: 500 }));
+  takeCall('memory/profile/get').reject(Object.assign(new Error('boom'), { status: 500 }));
+  takeCall('memory/preferences/get').resolve({ preferences: [] });
   await failing;
   assert.equal(saveBtn.disabled, true);
   assert.equal(errorEl.classList.contains('hidden'), false);
   await t.saveMemoryProfile();
-  assert.equal(calls.filter((call) => call.method === 'memory/profile/save').length, 1);
+  assert.equal(
+    calls.filter((call) => call.method === 'memory/profile/save').length,
+    1,
+  );
 
   // 4. Closing invalidates an in-flight load, so its result is discarded.
   const stale = t.openMemorySettings();
   t.closeMemorySettings();
-  pending.resolve({ profile: '- 过期内容' });
+  takeCall('memory/profile/get').resolve({ profile: '- 过期内容', revision: 'rev-x' });
+  takeCall('memory/preferences/get').resolve({ preferences: [] });
   await stale;
   assert.equal(input.value, '');
   assert.equal(saveBtn.disabled, true);
   assert.equal(modal.classList.contains('hidden'), true);
+
+  // 5. Scoped rules can be added and withdrawn with their current revision.
+  const rulesOpen = t.openMemorySettings();
+  takeCall('memory/profile/get').resolve({ profile: '', revision: 'rev-3' });
+  takeCall('memory/preferences/get').resolve({ preferences: [] });
+  await rulesOpen;
+  elements.get('memory-preference-scope').value = 'project_task';
+  elements.get('memory-preference-project').value = 'A';
+  elements.get('memory-preference-task').value = 'weekly_report';
+  elements.get('memory-preference-key').value = 'weekly_report.group_by';
+  elements.get('memory-preference-value').value = 'risk';
+
+  const adding = t.addMemoryPreference();
+  const setCall = await waitForCall('memory/preferences/set');
+  assert.deepEqual(JSON.parse(JSON.stringify(setCall.params)), {
+    scope: 'project_task',
+    project_id: 'A',
+    task_kind: 'weekly_report',
+    key: 'weekly_report.group_by',
+    value: 'risk',
+    expected_revision: 0,
+  });
+  setCall.resolve({
+    ok: true,
+    preference: {
+      scope: 'project_task',
+      scope_token: 'project:A+task:weekly_report',
+      project_id: 'A',
+      task_kind: 'weekly_report',
+      key: 'weekly_report.group_by',
+      value: 'risk',
+      revision: 9,
+    },
+  });
+  const reload = await waitForCall('memory/preferences/get');
+  reload.resolve({
+    preferences: [{
+      scope: 'project_task',
+      scope_token: 'project:A+task:weekly_report',
+      project_id: 'A',
+      task_kind: 'weekly_report',
+      key: 'weekly_report.group_by',
+      value: 'risk',
+      revision: 9,
+    }],
+  });
+  await adding;
+  assert.match(listEl.innerHTML, /project:A\+task:weekly_report/);
+  assert.match(listEl.innerHTML, /weekly_report\.group_by = risk/);
+
+  const withdrawing = t.withdrawMemoryPreference(0);
+  const withdrawCall = await waitForCall('memory/preferences/withdraw');
+  assert.equal(withdrawCall.params.expected_revision, 9);
+  withdrawCall.resolve({ ok: true });
+  const reloadAfterWithdraw = await waitForCall('memory/preferences/get');
+  reloadAfterWithdraw.resolve({ preferences: [] });
+  await withdrawing;
+  assert.match(listEl.innerHTML, /暂无作用域规则/);
 }
 
 async function tokenStorageTests() {

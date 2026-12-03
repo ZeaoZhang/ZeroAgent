@@ -109,16 +109,74 @@ def register_memory_tools(registry: ToolRegistry, config: AgentConfig) -> None:
     registry.register(ToolDefinition(
         name="memory_profile",
         description=_t(
-            "管理用户画像：记录/删除用户明确陈述的长期偏好、关系或承诺。"
-            "不要写入一次性状态、猜测或密钥。",
-            "Manage the user profile: add/remove durable preferences, relationships, "
-            "or commitments the user explicitly stated.",
+            "管理用户画像与作用域偏好。用户明确纠正一条长期规则时，用 action=set 按 "
+            "key 替换旧值；撤回用 withdraw + key，不需要记住原句。scope=project_task "
+            "表示“仅该项目+该任务类型”（例如 A 项目周报），优先级 project_task > "
+            "project > task > global，注入时只保留同一 key 最具体的一条。"
+            "add/remove 仅用于维护画像中的自由文本（section 分段）；作用域不明的"
+            "旧条目不要猜测成项目规则。不要写入一次性状态、猜测或密钥。",
+            "Manage the user profile and scoped preferences. When the user "
+            "explicitly corrects a durable rule, use action=set with a stable "
+            "key to replace the old value; withdraw by key without recalling "
+            "the exact wording. scope=project_task means that project AND task "
+            "kind only (e.g. project A weekly reports); precedence is "
+            "project_task > project > task > global, and only the most specific "
+            "value per key is injected. add/remove only edit free-form profile "
+            "sections; never guess a scope for old unscoped notes. Do not store "
+            "ephemeral state, guesses, or secrets.",
             lang,
         ),
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "remove", "list"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["set", "withdraw", "add", "remove", "list"],
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": [
+                        "global", "project", "task", "project_task", "project+task",
+                    ],
+                    "default": "global",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": _t(
+                        "项目标识；project/project_task 作用域可省略，默认取当前任务契约。",
+                        "Project id; optional for project/project_task, defaults "
+                        "to the current task contract.",
+                        lang,
+                    ),
+                },
+                "task_kind": {
+                    "type": "string",
+                    "description": _t(
+                        "任务类型（如 weekly_report）；task/project_task 可省略，"
+                        "默认取当前任务契约。",
+                        "Task kind (e.g. weekly_report); optional for task/"
+                        "project_task, defaults to the current task contract.",
+                        lang,
+                    ),
+                },
+                "key": {
+                    "type": "string",
+                    "description": _t(
+                        "稳定规则名，例如 weekly_report.group_by。",
+                        "Stable rule key, e.g. weekly_report.group_by.",
+                        lang,
+                    ),
+                },
+                "value": {"type": "string"},
+                "expected_revision": {
+                    "type": "integer",
+                    "description": _t(
+                        "可选。0=仅新建；正整数=必须匹配当前修订；省略=覆盖当前值。",
+                        "Optional. 0=create only; positive=must match current "
+                        "revision; omitted=replace current value.",
+                        lang,
+                    ),
+                },
                 "section": {
                     "type": "string",
                     "enum": ["Preferences", "Relationships", "Commitments"],
@@ -190,14 +248,21 @@ def _make_start_long_term_update_handler(config: AgentConfig):
             "保证对记忆库最小局部修改。\n"
         )
         memory_manager = getattr(getattr(handler, "parent", None), "memory", None)
+        contract = getattr(handler, "task_contract", None)
+        project_id = str(getattr(contract, "project_id", "") or "")
+        task_kind = str(getattr(contract, "task_kind", "") or "")
         if memory_manager is not None and hasattr(memory_manager, "get_global_memory_context"):
-            memory_ctx = memory_manager.get_global_memory_context()
+            memory_ctx = memory_manager.get_global_memory_context(
+                project_id=project_id, task_kind=task_kind,
+            )
         else:
             memory_ctx = MemoryManager(
                 memory_dir=config.memory_dir,
                 workspace_dir=config.workspace_dir,
                 language=config.resolved_language,
-            ).get_global_memory_context()
+            ).get_global_memory_context(
+                project_id=project_id, task_kind=task_kind,
+            )
         prompt += memory_ctx
 
         return StepOutcome(result, next_prompt=prompt, action=StepAction.CONTINUE)
@@ -284,6 +349,29 @@ def _remove_profile_line(profile: str, section: str, text: str) -> str | None:
     return None
 
 
+def _resolve_scope_ids(args: Dict[str, Any], handler: Any) -> tuple[str, str]:
+    """Use explicit args first, then the stable per-task contract."""
+    contract = getattr(handler, "task_contract", None)
+    project_id = str(
+        args.get("project_id") or getattr(contract, "project_id", "") or ""
+    ).strip()
+    task_kind = str(
+        args.get("task_kind") or getattr(contract, "task_kind", "") or ""
+    ).strip()
+    return project_id, task_kind
+
+
+def _parse_expected_revision(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("expected_revision must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expected_revision must be an integer") from exc
+
+
 def _make_memory_profile_handler(config: AgentConfig):
     """创建 memory_profile 的 ToolHandler 适配器."""
     def _handler(
@@ -296,28 +384,74 @@ def _make_memory_profile_handler(config: AgentConfig):
         section = str(args.get("section") or "Preferences").strip()
         try:
             manager = _profile_manager(config, handler)
+            project_id, task_kind = _resolve_scope_ids(args, handler)
             if action == "list":
-                yield "[Info] Read user profile.\n"
-                return {"status": "success", "profile": manager.read_user_profile()}
+                yield "[Info] Read user profile and scoped preferences.\n"
+                return {
+                    "status": "success",
+                    "profile": manager.read_user_profile(),
+                    "preferences": [p.to_dict() for p in manager.list_preferences()],
+                    "effective": [
+                        p.to_dict()
+                        for p in manager.resolve_preferences(project_id, task_kind)
+                    ],
+                }
+            if action in {"set", "withdraw"}:
+                scope = str(args.get("scope") or "global").strip()
+                key = str(args.get("key") or "").strip()
+                if not key:
+                    return {"status": "error", "msg": "key is required"}
+                expected_revision = _parse_expected_revision(
+                    args.get("expected_revision"),
+                )
+                contract = getattr(handler, "task_contract", None)
+                task_id = str(getattr(contract, "task_id", "") or "")
+                source = f"agent:{task_id}" if task_id else "agent"
+                if action == "set":
+                    value = args.get("value")
+                    if value is None or not str(value).strip():
+                        return {"status": "error", "msg": "value is required"}
+                    pref = manager.set_preference(
+                        scope=scope, key=key, value=str(value),
+                        project_id=project_id, task_kind=task_kind,
+                        expected_revision=expected_revision, source=source,
+                    )
+                    yield f"[Info] Set preference {pref.scope_token}/{pref.key}.\n"
+                    return {"status": "success", "preference": pref.to_dict()}
+                removed = manager.withdraw_preference(
+                    scope=scope, key=key,
+                    project_id=project_id, task_kind=task_kind,
+                    expected_revision=expected_revision,
+                )
+                yield f"[Info] Withdrew preference {removed.scope_token}/{removed.key}.\n"
+                return {"status": "success", "removed": removed.to_dict()}
             if action not in {"add", "remove"}:
                 return {"status": "error", "msg": f"unknown action: {action}"}
             if section not in _PROFILE_SECTIONS:
                 return {"status": "error", "msg": f"unknown section: {section}"}
             if not text:
                 return {"status": "error", "msg": "text is required"}
-            profile = manager.read_user_profile()
             if action == "add":
-                updated = _insert_profile_line(profile, section, text)
-                manager.write_user_profile(updated)
+                manager.mutate_user_profile(
+                    lambda profile: _insert_profile_line(profile, section, text)
+                )
                 yield f"[Info] Added to {section}.\n"
                 return {"status": "success", "added": True}
-            if action == "remove":
+            missing = False
+
+            def remove_line(profile: str) -> str:
+                nonlocal missing
                 updated = _remove_profile_line(profile, section, text)
                 if updated is None:
-                    return {"status": "error", "msg": "line not found"}
-                manager.write_user_profile(updated)
-                yield f"[Info] Removed from user profile.\n"
-                return {"status": "success", "removed": True}
+                    missing = True
+                    return profile
+                return updated
+
+            manager.mutate_user_profile(remove_line)
+            if missing:
+                return {"status": "error", "msg": "line not found"}
+            yield "[Info] Removed from user profile.\n"
+            return {"status": "success", "removed": True}
         except Exception as exc:  # noqa: BLE001 - 工具错误必须回报给模型
             return {"status": "error", "msg": str(exc)}
     return _handler

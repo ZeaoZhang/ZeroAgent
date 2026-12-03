@@ -20,6 +20,11 @@ HTTP API:
   POST   /channels/wechat/login/{session_id}/cancel
   GET    /config
   POST   /config
+  GET    /memory/profile
+  POST   /memory/profile
+  GET    /memory/preferences
+  POST   /memory/preferences/set
+  POST   /memory/preferences/withdraw
   GET    /model-profiles
   GET    /slash/commands
   POST   /slash/resolve
@@ -1586,15 +1591,77 @@ class AgentManager:
         return mm
 
     def memory_profile(self) -> dict:
-        """Return the injected user profile and its path."""
+        """Return the injected user profile, revision and scoped rules."""
         mm = self._profile_memory_manager()
-        return {"profile": mm.read_user_profile(), "path": mm.profile_path}
+        return {
+            "profile": mm.read_user_profile(),
+            "path": mm.profile_path,
+            "revision": mm.profile_revision(),
+            "preferences": [p.to_dict() for p in mm.list_preferences()],
+        }
 
-    def save_memory_profile(self, profile: str) -> dict:
-        """Replace the user profile file and return the stored text."""
+    def save_memory_profile(
+        self, profile: str, expected_revision: str | None = None,
+    ) -> dict:
+        """Replace the user profile; stale revisions must conflict."""
         mm = self._profile_memory_manager()
-        mm.write_user_profile(profile)
-        return {"profile": mm.read_user_profile(), "path": mm.profile_path}
+        revision = mm.save_user_profile(profile, expected_revision)
+        return {
+            "profile": mm.read_user_profile(),
+            "path": mm.profile_path,
+            "revision": revision,
+            "preferences": [p.to_dict() for p in mm.list_preferences()],
+        }
+
+    def memory_preferences(self) -> dict:
+        """Return every stored scoped rule (the full editor view)."""
+        mm = self._profile_memory_manager()
+        return {
+            "preferences": [p.to_dict() for p in mm.list_preferences()],
+            "path": mm.preferences_path,
+        }
+
+    def set_memory_preference(
+        self,
+        *,
+        scope: str,
+        key: str,
+        value: str,
+        project_id: str = "",
+        task_kind: str = "",
+        expected_revision: int | None = None,
+        source: str = "desktop",
+    ) -> dict:
+        mm = self._profile_memory_manager()
+        pref = mm.set_preference(
+            scope=scope,
+            key=key,
+            value=value,
+            project_id=project_id,
+            task_kind=task_kind,
+            expected_revision=expected_revision,
+            source=source,
+        )
+        return {"preference": pref.to_dict()}
+
+    def withdraw_memory_preference(
+        self,
+        *,
+        scope: str,
+        key: str,
+        project_id: str = "",
+        task_kind: str = "",
+        expected_revision: int | None = None,
+    ) -> dict:
+        mm = self._profile_memory_manager()
+        removed = mm.withdraw_preference(
+            scope=scope,
+            key=key,
+            project_id=project_id,
+            task_kind=task_kind,
+            expected_revision=expected_revision,
+        )
+        return {"removed": removed.to_dict()}
 
     def delete_session(self, sid: str) -> dict:
         with self.lock:
@@ -3189,14 +3256,112 @@ async def memory_profile_get_handler(request):
     return json_ok({"ok": True, **manager.memory_profile()})
 
 
+def _revision_error(exc: Exception) -> dict:
+    return {
+        "ok": False,
+        "conflict": True,
+        "error": str(exc),
+        "expectedRevision": getattr(exc, "expected_revision", None),
+        "actualRevision": getattr(exc, "actual_revision", None),
+    }
+
+
 async def memory_profile_save_handler(request):
+    from zero_agent.memory.manager import ProfileConflict
+
     data = await read_json(request)
     profile = data.get("profile")
     if not isinstance(profile, str):
         return json_ok({"ok": False, "error": "profile must be a string"}, status=400)
+    expected_revision = data.get("expected_revision")
+    if not isinstance(expected_revision, str) or not expected_revision:
+        return json_ok(
+            {"ok": False, "error": "expected_revision is required"},
+            status=400,
+        )
     try:
-        return json_ok({"ok": True, **manager.save_memory_profile(profile)})
+        result = manager.save_memory_profile(profile, expected_revision)
+        return json_ok({"ok": True, **result})
+    except ProfileConflict as exc:
+        payload = _revision_error(exc)
+        payload["revision"] = exc.actual_revision
+        return json_ok(payload, status=409)
     except ValueError as exc:
+        return json_ok({"ok": False, "error": str(exc)}, status=400)
+
+
+async def memory_preferences_get_handler(request):
+    try:
+        return json_ok({"ok": True, **manager.memory_preferences()})
+    except ValueError as exc:
+        return json_ok({"ok": False, "error": str(exc)}, status=400)
+
+
+def _preference_fields(data: dict) -> dict:
+    scope = data.get("scope") or "global"
+    if not isinstance(scope, str):
+        raise ValueError("scope must be a string")
+    project_id = data.get("project_id") or ""
+    task_kind = data.get("task_kind") or ""
+    if not isinstance(project_id, str) or not isinstance(task_kind, str):
+        raise ValueError("project_id and task_kind must be strings")
+    expected_revision = data.get("expected_revision")
+    if (
+        not isinstance(expected_revision, int)
+        or isinstance(expected_revision, bool)
+        or expected_revision < 0
+    ):
+        raise ValueError("expected_revision is required (0 for a new rule)")
+    return {
+        "scope": scope,
+        "project_id": project_id,
+        "task_kind": task_kind,
+        "expected_revision": expected_revision,
+    }
+
+
+async def memory_preferences_set_handler(request):
+    from zero_agent.memory.preferences import PreferenceConflict, PreferenceError
+
+    data = await read_json(request)
+    try:
+        fields = _preference_fields(data)
+        key = data.get("key")
+        value = data.get("value")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key is required")
+        if not isinstance(value, str):
+            raise ValueError("value must be a string")
+        result = manager.set_memory_preference(
+            key=key, value=value, **fields,
+        )
+        return json_ok({"ok": True, **result})
+    except PreferenceConflict as exc:
+        return json_ok(_revision_error(exc), status=409)
+    except (PreferenceError, ValueError) as exc:
+        return json_ok({"ok": False, "error": str(exc)}, status=400)
+
+
+async def memory_preferences_withdraw_handler(request):
+    from zero_agent.memory.preferences import (
+        PreferenceConflict,
+        PreferenceError,
+        PreferenceNotFound,
+    )
+
+    data = await read_json(request)
+    try:
+        fields = _preference_fields(data)
+        key = data.get("key")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key is required")
+        result = manager.withdraw_memory_preference(key=key, **fields)
+        return json_ok({"ok": True, **result})
+    except PreferenceConflict as exc:
+        return json_ok(_revision_error(exc), status=409)
+    except PreferenceNotFound as exc:
+        return json_ok({"ok": False, "error": str(exc)}, status=404)
+    except (PreferenceError, ValueError) as exc:
         return json_ok({"ok": False, "error": str(exc)}, status=400)
 
 
@@ -3748,6 +3913,11 @@ def create_app(
         wechat_qr_manager = WechatQrManager()
     app.router.add_get("/memory/profile", memory_profile_get_handler)
     app.router.add_post("/memory/profile", memory_profile_save_handler)
+    app.router.add_get("/memory/preferences", memory_preferences_get_handler)
+    app.router.add_post("/memory/preferences/set", memory_preferences_set_handler)
+    app.router.add_post(
+        "/memory/preferences/withdraw", memory_preferences_withdraw_handler,
+    )
     app.router.add_get("/channels", channels_handler)
     app.router.add_post("/channels/{channel_id}/start", channel_start_handler)
     app.router.add_post("/channels/{channel_id}/stop", channel_stop_handler)
