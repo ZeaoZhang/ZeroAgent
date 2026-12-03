@@ -31,7 +31,7 @@ from zero_agent.core.types import (
     TaskMode,
 )
 from zero_agent.llm.base import MockResponse
-from zero_agent.tools.registry import ToolDefinition, ToolHandler
+from zero_agent.tools.registry import ToolDefinition, ToolHandler, ToolRegistry
 
 
 def _exhaust(gen: Generator[Any, None, Any]) -> Any:
@@ -108,6 +108,26 @@ def test_second_dispatch_anchor_includes_latest_ref(mock_handler: BaseHandler) -
     assert "ref=1" in outcome.next_prompt
     assert "ref=2" in outcome.next_prompt
     assert "tool=custom_b" in outcome.next_prompt
+
+def test_draft_delivery_checks_bound_path_and_format(tmp_path, mock_config) -> None:
+    mock_config.workspace_dir = str(tmp_path)
+    handler = BaseHandler(registry=ToolRegistry.with_builtins(mock_config), cwd=str(tmp_path))
+
+    def dispatch(tool, **arguments):
+        return _exhaust(handler.dispatch(tool, arguments, MockResponse()))
+
+    dispatch("declare_outputs", paths=["report.json"])
+    dispatch("file_write", path="other.json", content='{"week": 2}')
+    rejected = dispatch("complete_task", answer="Saved report", evidence_refs=[2])
+    assert rejected.action is StepAction.CONTINUE
+    assert "report.json" in rejected.next_prompt
+
+    dispatch("file_write", path="report.json", content="{invalid")
+    assert dispatch("complete_task", answer="Saved report", evidence_refs=[3]).action is StepAction.CONTINUE
+    dispatch("file_write", path="report.json", content='{"week": 2}')
+    assert dispatch("complete_task", answer="Saved report", evidence_refs=[4]).action is StepAction.REQUEST_COMPLETION
+    assert handler.completion_certificate.verified_artifacts == (str(tmp_path / "report.json"),)
+
 
 def test_declared_execute_plain_result_is_successful_evidence(
     mock_handler: BaseHandler,

@@ -169,6 +169,7 @@ class TestToolRegistry:
 
         assert names == {
             "complete_task",
+            "declare_outputs",
             "code_run",
             "file_read",
             "file_patch",

@@ -84,9 +84,15 @@ def _consume_prompt(
     *,
     initial_mode: TaskMode = TaskMode.OPEN,
     plan_path: Optional[str] = None,
+    expected_artifacts: tuple[str, ...] = (),
+    project_id: str = "",
+    task_kind: str = "",
 ) -> TerminalEvent:
     try:
-        gen = agent.run(prompt, initial_mode=initial_mode, plan_path=plan_path)
+        options = {key: value for key, value in (
+            ("expected_artifacts", expected_artifacts), ("project_id", project_id), ("task_kind", task_kind),
+        ) if value}
+        gen = agent.run(prompt, initial_mode=initial_mode, plan_path=plan_path, **options)
     except Exception as exc:
         return TerminalEvent(
             status=TerminalStatus.FAILED,
@@ -123,6 +129,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if (args.output_file or args.project_id or args.task_kind) and (
+        not args.input or args.task or args.func or args.reflect
+    ):
+        parser.error("--output-file, --project-id and --task-kind require a one-shot -i request")
 
     # 热重启是 exec 同一进程：保留原会话 ID；新进程分配独立 ID。
     if not os.environ.get("ZA_RESUME_CHECKPOINT"):
@@ -244,7 +254,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             _run_task_mode(agent, args.task, args.history, resume_prompt=resume_prompt)
         elif args.input:
             # 一次性任务模式
-            _run_oneshot(agent, resume_prompt or args.input)
+            _run_oneshot(agent, resume_prompt or args.input, expected_artifacts=tuple(args.output_file),
+                         project_id=args.project_id, task_kind=args.task_kind)
         else:
             # 交互 REPL 模式
             _run_repl(
@@ -277,6 +288,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="一次性任务输入（非交互模式）",
     )
+    parser.add_argument("--output-file", action="append", default=[], metavar="PATH",
+                        help="Require a new or updated deliverable at PATH for -i (repeatable)")
+    parser.add_argument("--project-id", default="", help="Project scope for a one-shot task")
+    parser.add_argument("--task-kind", default="", help="Preference scope, e.g. weekly_report")
     parser.add_argument(
         "-v", "--verbose",
         action="store_true",
@@ -473,10 +488,12 @@ def _cli_hot_restart(agent: ZeroAgent, reason: str) -> None:
         raise SystemExit(75) from exc
 
 
-def _run_oneshot(agent: ZeroAgent, task: str) -> None:
+def _run_oneshot(agent: ZeroAgent, task: str, *, expected_artifacts: tuple[str, ...] = (),
+                 project_id: str = "", task_kind: str = "") -> None:
     """一次性任务模式：执行单个任务并退出."""
     try:
-        terminal = _consume_prompt(agent, task, _display_chunk)
+        terminal = _consume_prompt(agent, task, _display_chunk, expected_artifacts=expected_artifacts,
+                                   project_id=project_id, task_kind=task_kind)
     except KeyboardInterrupt:
         agent.abort()
         print("\n[Interrupted]")

@@ -210,6 +210,9 @@ def contract_to_payload(contract: Any) -> Optional[dict[str, Any]]:
         "user_request": contract.user_request,
         "mode": contract.mode.value,
         "plan_path": contract.plan_path,
+        "expected_artifacts": list(contract.expected_artifacts),
+        "project_id": contract.project_id,
+        "task_kind": contract.task_kind,
     }
 
 
@@ -227,6 +230,9 @@ def contract_from_payload(data: Any) -> Optional[TaskContract]:
         user_request=str(data.get("user_request") or ""),
         mode=mode,
         plan_path=data.get("plan_path"),
+        expected_artifacts=tuple(data.get("expected_artifacts", ())),
+        project_id=data.get("project_id", ""),
+        task_kind=data.get("task_kind", ""),
     )
 
 

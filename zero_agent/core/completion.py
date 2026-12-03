@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
+from zero_agent.core.artifacts import fingerprint
 from zero_agent.core.interruption import classify_interruption
 from zero_agent.core.types import (
     CompletionCertificate,
@@ -45,6 +46,20 @@ def evaluate_completion(
     mode = _task_mode(contract.mode)
     final_text = _visible_text(response) if final_text is None else final_text.strip()
     blocker = _completion_blocker(response, final_text)
+    if contract.expected_artifacts:
+        selected, error = _select_evidence(_records(ledger), evidence_refs)
+        if error:
+            return None, error
+        receipts = {}
+        for record in selected:
+            if _record_status(record) == "success":
+                receipts.update(_record_get(record, "artifact_digests") or {})
+        for path in contract.expected_artifacts:
+            if not receipts.get(path) or fingerprint(path, check_format=True) != receipts[path]:
+                return None, (
+                    f"[System] Undelivered artifact: {path}. Produce a readable, nonempty file "
+                    "at this path and cite this task's producing evidence record."
+                )
 
     if mode is TaskMode.OPEN:
         if blocker:
@@ -171,9 +186,10 @@ def _certificate(
         status="completed",
         reason=reason,
         evidence_count=len(_records(ledger)),
-        verify_status=verify_status,  # type: ignore[arg-type]
+        verify_status="pass" if contract.expected_artifacts and verify_status == "not_required" else verify_status,  # type: ignore[arg-type]
         plan_remaining=plan_remaining,
         final_text=final_text,
+        verified_artifacts=contract.expected_artifacts,
     )
 
 

@@ -24,6 +24,7 @@ from zero_agent.core.config import (
     load_default_config,
     normalize_permission_mode,
 )
+from zero_agent.core.artifacts import normalize_paths
 from zero_agent.core.checkpoint import CONTINUATION_PROMPT
 from zero_agent.core import checkpoint as checkpoint_store
 from zero_agent.core import hot_restart
@@ -633,6 +634,9 @@ class ZeroAgent:
         plan_path: Optional[str] = None,
         prompt_capabilities: Iterable[str] = (),
         record_activity: bool = True,
+        expected_artifacts: tuple[str, ...] = (),
+        project_id: str = "",
+        task_kind: str = "",
     ) -> Generator[Any, None, TerminalEvent]:
         """执行单次 agent 任务.
 
@@ -647,6 +651,9 @@ class ZeroAgent:
             plan_path: PLAN/EXECUTING 任务必须提供的 plan 文件路径.
             prompt_capabilities: 本次任务运行环境支持的能力提示块.
             record_activity: 是否刷新用户活跃时间戳；后台任务应传 False.
+            expected_artifacts: 本次任务必须生成或更新的文件，相对路径以工作区为基准.
+            project_id: 任务的固定项目标识，省略时从活动项目取得.
+            task_kind: 用来匹配个人偏好的任务类型.
 
         Yields:
             str → 状态文本，供 UI 实时展示.
@@ -699,11 +706,18 @@ class ZeroAgent:
         self._apply_resume_handler_state()
         effective_initial_content = initial_user_content
         if pending_state is None:
+            if not project_id and self.extensions is not None:
+                active_project = self.extensions.services.get("active_project")
+                if callable(active_project):
+                    project_id = active_project() or ""
             self.handler.task_contract = TaskContract(
                 task_id=f"task-{time.time_ns()}",
                 user_request=user_input,
                 mode=initial_mode,
                 plan_path=plan_path,
+                expected_artifacts=normalize_paths(expected_artifacts, self.config.workspace_dir),
+                project_id=project_id,
+                task_kind=task_kind,
             )
             self.handler.evidence_ledger = EvidenceLedger()
             self.handler.plan_verify_status = "missing"
@@ -1928,7 +1942,10 @@ class ZeroAgent:
         ))
         blocks.append(PromptBlock(
             "memory",
-            self.memory.get_global_memory_context(),
+            self.memory.get_global_memory_context(
+                project_id=self.handler.task_contract.project_id,
+                task_kind=self.handler.task_contract.task_kind,
+            ),
             dynamic=True,
         ))
         blocks.append(PromptBlock(
@@ -1936,6 +1953,10 @@ class ZeroAgent:
             f"\n{localizer.task_control(self.handler.task_contract.mode)}\n",
             dynamic=True,
         ))
+
+        if self.handler.task_contract.expected_artifacts:
+            blocks.append(PromptBlock("expected_artifacts", "\nRequired output files:\n" +
+                                      "\n".join(self.handler.task_contract.expected_artifacts), dynamic=True))
 
         # 自我扩展/自我升级：真实路径 + 当前模式 + 底线，避免模型靠猜测改自己
         from zero_agent.core import self_prompt
