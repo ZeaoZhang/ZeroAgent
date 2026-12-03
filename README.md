@@ -106,7 +106,7 @@ zero-agent -i '用本周素材生成 A 项目周报草稿' \
 
 ### 跨周偏好与后台任务
 
-在桌面「用户画像」里，选择「项目 + 任务类型」，填入项目 `A`、任务类型 `weekly_report`、规则 `weekly_report.group_by` 和值 `risk`。同一个键可以设置全局默认值。撤回项目例外后，下一次任务使用匹配的默认值。旧版 `user_profile.md` 继续作为自由文本备注，规则及修订号位于 `memory_dir/preferences.db`。两个窗口同时修改同一条记录时，后保存的窗口会收到冲突提示。
+在桌面「用户画像」里，选择「项目 + 任务类型」，填入项目 `A`、任务类型 `weekly_report`、规则 `weekly_report.group_by` 和值 `risk`。同一个键可以设置全局默认值。撤回项目例外后，下一次任务使用匹配的默认值；助手也可以用 `memory_profile(action="withdraw", scope="project_task", keep=["weekly_report.delivery"])` 一次撤回该例外中的整组规则，只保留明确要继续生效的规则。旧版 `user_profile.md` 继续作为自由文本备注，规则及修订号位于 `memory_dir/preferences.db`。两个窗口同时修改同一条记录时，后保存的窗口会收到冲突提示。
 
 定时任务 JSON 可指定 `project_id` 与 `task_kind`。`/scheduler` 显示待答项。用 `/scheduler reply <wait_id> <答复>` 回答指定问题，或用 `/scheduler reply <run_id> <答复>` 回答该次运行当前的问题。重启后继续使用相同标识。详见 [Reflect 使用指南](docs/reflect.md)。
 

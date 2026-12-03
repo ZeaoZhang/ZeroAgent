@@ -70,6 +70,7 @@ def test_on_registers_browser_tools_with_owner(tmp_path: Path, monkeypatch) -> N
     assert {tool.name for tool in runtime.registry.list_all()} == BROWSER_TOOLS | {
         "complete_task",
         "code_run",
+        "declare_outputs",
         "file_read",
         "file_patch",
         "file_write",

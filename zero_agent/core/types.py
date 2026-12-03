@@ -121,6 +121,11 @@ class TerminalEvent:
     def to_dict(self) -> dict[str, Any]:
         """Serialize the event with stable literal field names."""
 
+        certificate = asdict(self.certificate) if self.certificate else None
+        if certificate is not None:
+            certificate["verified_artifacts"] = list(
+                self.certificate.verified_artifacts
+            )
         return {
             "type": self.type,
             "status": self.status.value,
@@ -129,7 +134,7 @@ class TerminalEvent:
             "data": self.data,
             "turn": self.turn,
             "source": self.source,
-            "certificate": asdict(self.certificate) if self.certificate else None,
+            "certificate": certificate,
         }
 
 
