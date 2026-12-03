@@ -48,8 +48,13 @@ let modelStatus, currentModelEl, tokenUsageEl, modelPickerModal, modelList;
 let channelSettingsModal, channelListEl, channelSettingsBtn;
 let memorySettingsModal, memorySettingsBtn, memoryProfileInput, memorySettingsError;
 let memorySettingsSaveBtn;
+let memoryPreferencesListEl, memoryPreferenceScopeEl, memoryPreferenceProjectEl;
+let memoryPreferenceTaskEl, memoryPreferenceKeyEl, memoryPreferenceValueEl;
+let memoryPreferenceAddBtn;
+let memoryPreferences = [];
 // Guards against writing a stale (or failed) load back over the real profile.
 let memoryProfileLoadId = 0;
+let memoryProfileRevision = '';
 let channelConfigModal, channelConfigTitle, channelConfigForm, channelConfigError;
 let wechatQrPanel, wechatQrImage, wechatQrStatus;
 let diagnosticsLogEl, diagnosticsPanel;
@@ -3229,6 +3234,7 @@ async function handleContinueCommand(arg) {
 function formatSchedulerStatus(data) {
   if (!data?.ok) return data?.error || 'Scheduler status unavailable.';
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  const waiting = Array.isArray(data.waiting) ? data.waiting : [];
   const lines = [
     `Scheduler: ${data.running ? `running${data.pid ? ` (pid ${data.pid})` : ''}` : 'stopped'}`,
     '',
@@ -3240,20 +3246,43 @@ function formatSchedulerStatus(data) {
     for (const task of tasks) {
       const state = task.enabled ? 'enabled' : 'disabled';
       const schedule = task.schedule || 'no schedule';
-      lines.push(`- ${task.name}: ${state}, ${schedule}`);
+      const run = task.status ? `, ${task.status}` : '';
+      lines.push(`- ${task.name}: ${state}, ${schedule}${run}`);
     }
   }
-  lines.push('', 'Commands: /scheduler start');
+  if (waiting.length) {
+    lines.push('', 'Waiting for reply:');
+    for (const item of waiting) {
+      const queued = item.pending_reply ? ' (reply queued)' : '';
+      lines.push(
+        `- ${item.name} run=${item.run_id || '?'} wait=${item.wait_id || '?'} ` +
+        `[${item.kind}]${queued}: ${item.question || ''}`,
+      );
+    }
+  }
+  lines.push('', 'Commands: /scheduler start | /scheduler reply <run-id-or-wait-id> <answer>');
   return lines.join('\n');
 }
 
 async function handleSchedulerCommand(arg) {
-  const action = (arg || '').trim().toLowerCase();
-  if (!action) {
+  const raw = (arg || '').trim();
+  if (!raw) {
     const status = await window.zeroAgent.rpc('scheduler/status', {});
     showSystem(formatSchedulerStatus(status));
     return;
   }
+  const replyMatch = raw.match(/^reply\s+(\S+)\s+([\s\S]+)$/i);
+  if (replyMatch) {
+    const result = await window.zeroAgent.rpc('scheduler/reply', {
+      wait_id: replyMatch[1],
+      answer: replyMatch[2].trim(),
+    });
+    showSystem(result?.message || result?.error || 'Scheduler reply requested.');
+    const status = await window.zeroAgent.rpc('scheduler/status', {});
+    showSystem(formatSchedulerStatus(status));
+    return;
+  }
+  const action = raw.toLowerCase();
   if (action === 'start') {
     const result = await window.zeroAgent.rpc('scheduler/start', {});
     showSystem(result?.message || result?.error || 'Scheduler start requested.');
@@ -3261,7 +3290,7 @@ async function handleSchedulerCommand(arg) {
     showSystem(formatSchedulerStatus(status));
     return;
   }
-  showSystem('Usage: /scheduler or /scheduler start');
+  showSystem('Usage: /scheduler, /scheduler start, or /scheduler reply <run-id-or-wait-id> <answer>');
 }
 
 async function handleSlash(cmd) {
@@ -4163,6 +4192,102 @@ function toggleChannelSettings() {
 
 function _setMemoryProfileLoaded(loaded) {
   if (memorySettingsSaveBtn) memorySettingsSaveBtn.disabled = !loaded;
+  if (memoryPreferenceAddBtn) memoryPreferenceAddBtn.disabled = !loaded;
+}
+
+function memoryErrorMessage(error, operation) {
+  if (Number(error?.status) === 409 || error?.data?.conflict) {
+    return `${operation}冲突：内容已在别处更新，请重新打开后再试。`;
+  }
+  return formatRequestError(error, operation);
+}
+
+function _showMemoryError(message) {
+  if (!memorySettingsError) return;
+  memorySettingsError.textContent = message;
+  memorySettingsError.classList.remove('hidden');
+}
+
+function renderMemoryPreferences() {
+  if (!memoryPreferencesListEl) return;
+  if (!memoryPreferences.length) {
+    memoryPreferencesListEl.innerHTML = '<p class="memory-preferences-empty">暂无作用域规则。</p>';
+    return;
+  }
+  memoryPreferencesListEl.innerHTML = memoryPreferences.map((pref, index) => `
+    <div class="memory-preference-row">
+      <div class="memory-preference-main">
+        <code class="memory-preference-scope">${escapeHtml(pref.scope_token || 'global')}</code>
+        <span class="memory-preference-rule">${escapeHtml(pref.key)} = ${escapeHtml(pref.value)}</span>
+        <span class="memory-preference-rev">rev ${escapeHtml(String(pref.revision ?? ''))}</span>
+      </div>
+      <button type="button" class="btn ghost" data-memory-preference-withdraw="${index}">撤回</button>
+    </div>
+  `).join('');
+}
+
+async function reloadMemoryPreferences(loadId = memoryProfileLoadId) {
+  const result = await window.zeroAgent.rpc('memory/preferences/get', {});
+  if (loadId !== memoryProfileLoadId) return;
+  memoryPreferences = Array.isArray(result.preferences) ? result.preferences : [];
+  renderMemoryPreferences();
+}
+
+function _memoryPreferenceIdentity(scope, projectId, taskKind, key) {
+  return memoryPreferences.find((pref) => (
+    (pref.scope || 'global') === scope
+    && (pref.project_id || '') === (projectId || '')
+    && (pref.task_kind || '') === (taskKind || '')
+    && pref.key === key
+  ));
+}
+
+async function addMemoryPreference() {
+  if (memoryPreferenceAddBtn?.disabled) return;
+  const scope = memoryPreferenceScopeEl?.value || 'global';
+  const projectId = (memoryPreferenceProjectEl?.value || '').trim();
+  const taskKind = (memoryPreferenceTaskEl?.value || '').trim();
+  const key = (memoryPreferenceKeyEl?.value || '').trim();
+  const value = (memoryPreferenceValueEl?.value || '').trim();
+  if (!key || !value) {
+    _showMemoryError('规则 key 和值都不能为空。');
+    return;
+  }
+  const existing = _memoryPreferenceIdentity(scope, projectId, taskKind, key);
+  try {
+    await window.zeroAgent.rpc('memory/preferences/set', {
+      scope,
+      project_id: projectId,
+      task_kind: taskKind,
+      key,
+      value,
+      expected_revision: existing ? existing.revision : 0,
+    });
+    await reloadMemoryPreferences();
+    if (memoryPreferenceKeyEl) memoryPreferenceKeyEl.value = '';
+    if (memoryPreferenceValueEl) memoryPreferenceValueEl.value = '';
+    memorySettingsError?.classList.add('hidden');
+  } catch (err) {
+    _showMemoryError(memoryErrorMessage(err, '保存规则'));
+  }
+}
+
+async function withdrawMemoryPreference(index) {
+  const pref = memoryPreferences[index];
+  if (!pref) return;
+  try {
+    await window.zeroAgent.rpc('memory/preferences/withdraw', {
+      scope: pref.scope || 'global',
+      project_id: pref.project_id || '',
+      task_kind: pref.task_kind || '',
+      key: pref.key,
+      expected_revision: pref.revision,
+    });
+    await reloadMemoryPreferences();
+    memorySettingsError?.classList.add('hidden');
+  } catch (err) {
+    _showMemoryError(memoryErrorMessage(err, '撤回规则'));
+  }
 }
 
 async function openMemorySettings() {
@@ -4172,17 +4297,30 @@ async function openMemorySettings() {
   memorySettingsError?.classList.add('hidden');
   const loadId = ++memoryProfileLoadId;
   if (memoryProfileInput) memoryProfileInput.value = '';
+  memoryProfileRevision = '';
+  memoryPreferences = [];
+  renderMemoryPreferences();
   // Saving before a successful read would write an empty/stale profile back.
   _setMemoryProfileLoaded(false);
   try {
-    const result = await window.zeroAgent.rpc('memory/profile/get', {});
+    const [profileResult, rulesResult] = await Promise.allSettled([
+      window.zeroAgent.rpc('memory/profile/get', {}),
+      window.zeroAgent.rpc('memory/preferences/get', {}),
+    ]);
     if (loadId !== memoryProfileLoadId) return;
-    memoryProfileInput.value = result.profile || '';
-    _setMemoryProfileLoaded(true);
+    if (profileResult.status === 'rejected') throw profileResult.reason;
+    const loaded = profileResult.value || {};
+    memoryProfileInput.value = loaded.profile || '';
+    memoryProfileRevision = loaded.revision || '';
+    const loadedPreferences = rulesResult.status === 'fulfilled'
+      ? rulesResult.value?.preferences
+      : loaded.preferences;
+    memoryPreferences = Array.isArray(loadedPreferences) ? loadedPreferences : [];
+    renderMemoryPreferences();
+    _setMemoryProfileLoaded(Boolean(memoryProfileRevision));
   } catch (err) {
     if (loadId !== memoryProfileLoadId) return;
-    memorySettingsError.textContent = formatRequestError(err, '读取用户画像');
-    memorySettingsError.classList.remove('hidden');
+    _showMemoryError(memoryErrorMessage(err, '读取用户画像'));
     _setMemoryProfileLoaded(false);
   }
 }
@@ -4190,6 +4328,7 @@ async function openMemorySettings() {
 function closeMemorySettings() {
   // Any in-flight load belongs to the previous opening: drop its result.
   memoryProfileLoadId += 1;
+  memoryProfileRevision = '';
   _setMemoryProfileLoaded(false);
   memorySettingsModal?.classList.add('hidden');
   memorySettingsBtn?.setAttribute('aria-expanded', 'false');
@@ -4199,12 +4338,15 @@ async function saveMemoryProfile() {
   if (!memoryProfileInput) return;
   if (memorySettingsSaveBtn?.disabled) return;
   try {
-    await window.zeroAgent.rpc('memory/profile/save', { profile: memoryProfileInput.value });
+    const result = await window.zeroAgent.rpc('memory/profile/save', {
+      profile: memoryProfileInput.value,
+      expected_revision: memoryProfileRevision,
+    });
+    memoryProfileRevision = result?.revision || memoryProfileRevision;
     closeMemorySettings();
     showSystem('用户画像已保存，下一个任务生效。');
   } catch (err) {
-    memorySettingsError.textContent = formatRequestError(err, '保存用户画像');
-    memorySettingsError.classList.remove('hidden');
+    _showMemoryError(memoryErrorMessage(err, '保存用户画像'));
   }
 }
 
@@ -4954,6 +5096,13 @@ const imagePreviews = document.getElementById('image-previews');
   memoryProfileInput = $('memory-profile-input');
   memorySettingsError = $('memory-settings-error');
   memorySettingsSaveBtn = $('memory-settings-save');
+  memoryPreferencesListEl = $('memory-preferences-list');
+  memoryPreferenceScopeEl = $('memory-preference-scope');
+  memoryPreferenceProjectEl = $('memory-preference-project');
+  memoryPreferenceTaskEl = $('memory-preference-task');
+  memoryPreferenceKeyEl = $('memory-preference-key');
+  memoryPreferenceValueEl = $('memory-preference-value');
+  memoryPreferenceAddBtn = $('memory-preference-add');
   _setMemoryProfileLoaded(false);
   channelConfigModal = $('channel-config-modal');
   channelConfigTitle = $('channel-config-title');
@@ -5085,6 +5234,12 @@ const imagePreviews = document.getElementById('image-previews');
   $('close-memory-settings')?.addEventListener('click', closeMemorySettings);
   $('memory-settings-cancel')?.addEventListener('click', closeMemorySettings);
   $('memory-settings-save')?.addEventListener('click', saveMemoryProfile);
+  memoryPreferenceAddBtn?.addEventListener('click', addMemoryPreference);
+  memoryPreferencesListEl?.addEventListener('click', (event) => {
+    const target = event.target?.closest?.('[data-memory-preference-withdraw]');
+    if (!target) return;
+    withdrawMemoryPreference(Number(target.getAttribute('data-memory-preference-withdraw')));
+  });
   memorySettingsModal?.querySelector('.modal-backdrop')?.addEventListener('click', closeMemorySettings);
   $('close-channel-settings')?.addEventListener('click', closeChannelSettings);
   $('channel-settings-done')?.addEventListener('click', closeChannelSettings);

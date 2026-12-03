@@ -446,6 +446,24 @@ def _make_file_read_handler(config: AgentConfig):
     return _handler
 
 
+def _record_assistant_write(config: AgentConfig, path: str, tool: str) -> None:
+    """Mark a file-tool write to a self-mod target as assistant-originated."""
+
+    try:
+        from zero_agent.release.provenance import record_assistant_write
+        from zero_agent.utils.files import project_root
+
+        record_assistant_write(
+            path,
+            home=getattr(config, "extensions_home", None),
+            project_root_path=project_root(),
+            memory_dir=getattr(config, "memory_dir", None),
+            tool=tool,
+        )
+    except Exception:  # noqa: BLE001 - provenance must never break a write
+        return
+
+
 def _make_file_write_handler(config: AgentConfig):
     """创建 file_write 的 ToolHandler 适配器."""
     def _handler(
@@ -493,6 +511,7 @@ def _make_file_write_handler(config: AgentConfig):
                 fmode = "a" if mode == "append" else "w"
                 with open(path, fmode, encoding="utf-8") as f:
                     f.write(content)
+            _record_assistant_write(config, path, "file_write")
             yield f"[Status] OK {mode.capitalize()} 成功 ({len(content)} bytes)\n"
             return {"status": "success", "writed_bytes": len(content)}
         except Exception as e:
@@ -534,6 +553,8 @@ def _make_file_patch_handler(config: AgentConfig):
                 action=StepAction.CONTINUE,
             )
         result = file_patch(path, old_content, new_content)
+        if isinstance(result, dict) and result.get("status") == "success":
+            _record_assistant_write(config, path, "file_patch")
         yield f"\n{str(result)}\n"
         return result
     return _handler

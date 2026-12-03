@@ -2848,20 +2848,188 @@ async def test_memory_profile_endpoints_round_trip(monkeypatch, tmp_path):
         assert payload["ok"] is True
         assert payload["path"].endswith("user_profile.md")
         assert "## Preferences" in payload["profile"]
+        assert isinstance(payload["revision"], str) and payload["revision"]
+        assert payload["preferences"] == []
+        revision = payload["revision"]
 
         saved = await client.post(
             "/memory/profile",
             headers={"Authorization": "Bearer secret"},
-            json={"profile": "# User Profile\n\n## Preferences\n- 喜欢黑咖啡\n"},
+            json={
+                "profile": "# User Profile\n\n## Preferences\n- 喜欢黑咖啡\n",
+                "expected_revision": revision,
+            },
         )
         assert saved.status == 200
-        stored = (await saved.json())["profile"]
-        assert "- 喜欢黑咖啡" in stored
+        stored = await saved.json()
+        assert "- 喜欢黑咖啡" in stored["profile"]
+        assert stored["revision"] != revision
 
         fetched = await client.get(
             "/memory/profile", headers={"Authorization": "Bearer secret"},
         )
         assert "- 喜欢黑咖啡" in (await fetched.json())["profile"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_profile_save_requires_revision_and_reports_conflict(
+    monkeypatch, tmp_path,
+):
+    import dataclasses
+
+    base_config = dataclasses.replace(
+        desktop_bridge.load_default_config(),
+        memory_dir=str(tmp_path / "memory"),
+    )
+    monkeypatch.setattr(desktop_bridge.manager, "memory_dir", base_config.memory_dir)
+    monkeypatch.setattr(
+        desktop_bridge.manager, "workspace_dir", str(tmp_path / "workspace"),
+    )
+    client = await _open_test_client()
+    try:
+        first = await client.get(
+            "/memory/profile", headers={"Authorization": "Bearer secret"},
+        )
+        stale_revision = (await first.json())["revision"]
+
+        missing = await client.post(
+            "/memory/profile",
+            headers={"Authorization": "Bearer secret"},
+            json={"profile": "# User Profile\n"},
+        )
+        assert missing.status == 400
+        assert "expected_revision" in (await missing.json())["error"]
+
+        # Another writer (the agent tool) replaces the profile.
+        from zero_agent.memory.manager import MemoryManager
+
+        other = MemoryManager(
+            memory_dir=base_config.memory_dir,
+            workspace_dir=str(tmp_path / "workspace"),
+        )
+        other.write_user_profile("# User Profile\n\n## Preferences\n- 由 Agent 写入\n")
+
+        conflict = await client.post(
+            "/memory/profile",
+            headers={"Authorization": "Bearer secret"},
+            json={
+                "profile": "# User Profile\n\n## Preferences\n- 桌面旧内容\n",
+                "expected_revision": stale_revision,
+            },
+        )
+        assert conflict.status == 409
+        body = await conflict.json()
+        assert body["conflict"] is True
+        assert body["expectedRevision"] == stale_revision
+        assert body["actualRevision"] != stale_revision
+        assert "- 由 Agent 写入" in other.read_user_profile()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_preference_endpoints_cas_round_trip(monkeypatch, tmp_path):
+    import dataclasses
+
+    base_config = dataclasses.replace(
+        desktop_bridge.load_default_config(),
+        memory_dir=str(tmp_path / "memory"),
+    )
+    monkeypatch.setattr(desktop_bridge.manager, "memory_dir", base_config.memory_dir)
+    monkeypatch.setattr(
+        desktop_bridge.manager, "workspace_dir", str(tmp_path / "workspace"),
+    )
+    headers = {"Authorization": "Bearer secret"}
+    client = await _open_test_client()
+    try:
+        created = await client.post(
+            "/memory/preferences/set",
+            headers=headers,
+            json={
+                "scope": "project_task",
+                "project_id": "A",
+                "task_kind": "weekly_report",
+                "key": "weekly_report.group_by",
+                "value": "risk",
+                "expected_revision": 0,
+            },
+        )
+        assert created.status == 200
+        created_body = await created.json()
+        revision = created_body["preference"]["revision"]
+        assert revision > 0
+        assert created_body["preference"]["scope_token"] == (
+            "project:A+task:weekly_report"
+        )
+
+        listed = await client.get("/memory/preferences", headers=headers)
+        rules = (await listed.json())["preferences"]
+        assert len(rules) == 1
+        assert rules[0]["value"] == "risk"
+
+        # Stale revision cannot overwrite.
+        stale = await client.post(
+            "/memory/preferences/set",
+            headers=headers,
+            json={
+                "scope": "project_task",
+                "project_id": "A",
+                "task_kind": "weekly_report",
+                "key": "weekly_report.group_by",
+                "value": "person",
+                "expected_revision": revision + 99,
+            },
+        )
+        assert stale.status == 409
+        stale_body = await stale.json()
+        assert stale_body["conflict"] is True
+        assert stale_body["actualRevision"] == revision
+
+        withdrawn = await client.post(
+            "/memory/preferences/withdraw",
+            headers=headers,
+            json={
+                "scope": "project_task",
+                "project_id": "A",
+                "task_kind": "weekly_report",
+                "key": "weekly_report.group_by",
+                "expected_revision": revision,
+            },
+        )
+        assert withdrawn.status == 200
+        assert (await withdrawn.json())["removed"]["value"] == "risk"
+
+        # Delete then recreate must not accept the old revision.
+        recreated = await client.post(
+            "/memory/preferences/set",
+            headers=headers,
+            json={
+                "scope": "project_task",
+                "project_id": "A",
+                "task_kind": "weekly_report",
+                "key": "weekly_report.group_by",
+                "value": "risk",
+                "expected_revision": 0,
+            },
+        )
+        assert recreated.status == 200
+        new_revision = (await recreated.json())["preference"]["revision"]
+        assert new_revision > revision
+        stale_after_recreate = await client.post(
+            "/memory/preferences/withdraw",
+            headers=headers,
+            json={
+                "scope": "project_task",
+                "project_id": "A",
+                "task_kind": "weekly_report",
+                "key": "weekly_report.group_by",
+                "expected_revision": revision,
+            },
+        )
+        assert stale_after_recreate.status == 409
+        assert (await stale_after_recreate.json())["actualRevision"] == new_revision
     finally:
         await client.close()
 

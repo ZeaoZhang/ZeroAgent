@@ -121,6 +121,7 @@ class TestTerminalEvent:
                 "verify_status": "pass",
                 "plan_remaining": 0,
                 "final_text": "done",
+                "verified_artifacts": [],
             },
         }
 

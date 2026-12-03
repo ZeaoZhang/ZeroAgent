@@ -137,10 +137,43 @@
         return http('/scheduler');
       case 'scheduler/start':
         return http('/scheduler/start', { method: 'POST', body: params || {} });
+      case 'scheduler/reply':
+        return http('/scheduler/reply', { method: 'POST', body: params || {} });
       case 'memory/profile/get':
         return http('/memory/profile');
       case 'memory/profile/save':
-        return http('/memory/profile', { method: 'POST', body: { profile: params.profile || '' } });
+        return http('/memory/profile', {
+          method: 'POST',
+          body: {
+            profile: params.profile || '',
+            expected_revision: params.expected_revision || '',
+          },
+        });
+      case 'memory/preferences/get':
+        return http('/memory/preferences');
+      case 'memory/preferences/set':
+        return http('/memory/preferences/set', {
+          method: 'POST',
+          body: {
+            scope: params.scope || 'global',
+            project_id: params.project_id || '',
+            task_kind: params.task_kind || '',
+            key: params.key || '',
+            value: params.value || '',
+            expected_revision: params.expected_revision,
+          },
+        });
+      case 'memory/preferences/withdraw':
+        return http('/memory/preferences/withdraw', {
+          method: 'POST',
+          body: {
+            scope: params.scope || 'global',
+            project_id: params.project_id || '',
+            task_kind: params.task_kind || '',
+            key: params.key || '',
+            expected_revision: params.expected_revision,
+          },
+        });
       case 'channels/list':
         return http('/channels');
       case 'channels/start': {

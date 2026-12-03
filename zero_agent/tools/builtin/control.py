@@ -49,6 +49,20 @@ def register_control_tools(registry: ToolRegistry, config: AgentConfig) -> None:
 
 
     registry.register(ToolDefinition(
+        name="declare_outputs",
+        description=_t(
+            "用户要求生成文件时，先绑定交付路径，再执行写入或脚本。已绑定的路径不能取消。",
+            "Before producing a requested file, bind its delivery path. Bound paths cannot be removed.",
+            lang,
+        ),
+        parameters={"type": "object", "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        }, "required": ["paths"]},
+        handler=lambda _args, _response, _handler: None,
+        category="control", evidence_kind="system", promotes_task_state=False, effects=("control",),
+    ))
+
+    registry.register(ToolDefinition(
         name="enter_plan_mode",
         description=_t(
             "进入计划模式并绑定 plan.md 路径。仅在需要创建可验证计划时调用。",

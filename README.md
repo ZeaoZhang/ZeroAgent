@@ -6,7 +6,7 @@ ZeroAgent 是一个基于 `litellm` 的可复用自主 Agent 框架，采用 gen
 
 - **Generator-based Agent Loop**: LLM 调用和工具执行以 Python generator 流式产出状态，最终返回结构化结果。
 - **多后端与容错**: 支持多个 LLM backend、运行时切换、failover 和 spring-back。
-- **工具注册表**: `ToolRegistry.with_builtins()` 默认注册 12 个核心原子工具，并支持自定义工具注册。
+- **工具注册表**: `ToolRegistry.with_builtins()` 注册核心工具，并支持自定义工具注册。
 - **双语自适应**: 系统提示、工具描述和 handler 消息支持中文、英文和自动语言选择。
 - **文本工具调用回退**: 对不支持原生 tool calling 的模型，可从 XML/JSON 文本中解析工具调用。
 - **记忆与压缩**: 分层记忆管理、历史标签压缩、消息裁剪和 OCR/视觉记忆扩展。
@@ -65,9 +65,10 @@ pip install -e ".[all-extras]"
 
 ## 工具清单
 
-`ToolRegistry.with_builtins()` 默认只注册以下 12 个核心工具:
+`ToolRegistry.with_builtins()` 提供以下核心工具：
 
 - `complete_task`
+- `declare_outputs`
 - `code_run`
 - `file_read`
 - `file_write`
@@ -79,6 +80,10 @@ pip install -e ".[all-extras]"
 - `update_working_checkpoint`
 - `start_long_term_update`
 - `ask_user`
+- `enter_plan_mode`
+- `add_done_hook`
+- `session_history`
+- `memory_profile`
 
 浏览器工具（`web_scan` / `web_execute_js` / `web_screenshot` / `web_tabs` / `web_cdp` / `web_input` / `web_network` / `web_intercept` / `web_wait` / `upload` / `download`）由可选能力扩展 [`browser_tools/`](zero_agent/extensions/builtin/browser_tools/) 加载，不再默认注册。`extensions.browser: auto`（默认）只在 `[browser]` runtime 可导入时注册。`true` 强制启用，`false` 关闭。
 
@@ -87,6 +92,47 @@ pip install -e ".[all-extras]"
 ### 自定义工具与任务证据
 
 通过 `ToolRegistry.register(ToolDefinition(...))` 注册的工具，如果其成功结果需要被 `complete_task.evidence_refs` 引用，必须声明合法的 `evidence_kind`（`read`、`write`、`execute`、`web` 或 `verify`）。声明为上述类型的工具，handler 正常返回的普通字符串/字典会记录为 `success`；结果字典显式返回 `status=error` 或 `status=interrupt` 时记录为失败。未声明证据类型的自定义工具会保守地保持任务为 `OPEN`，不会将任务推进到要求证据引用的 `EXECUTING` 状态；`memory`、`user` 和 `system` 类型也不会触发该推进。
+
+### 要求交付文件
+
+```bash
+zero-agent -i '用本周素材生成 A 项目周报草稿' \
+  --project-id A --task-kind weekly_report --output-file reports/week-2.md
+```
+
+`--output-file` 可重复指定，相对路径以工作区为基准。Python 调用使用 `ZeroAgent.run(..., expected_artifacts=("reports/week-2.md",), project_id="A", task_kind="weekly_report")`。交互中由助手选择文件名时，先调用 `declare_outputs(paths=[...])` 再写文件。调用工具只能追加交付要求。
+
+`complete_task` 必须引用生成了目标文件新内容的成功工具记录。运行时检查文件仍然可读、非空且内容摘要符合记录。Markdown、纯文本和 CSV 还须包含有效的 UTF-8 非空白文本，JSON 必须能解析。验证过的路径通过 `terminal.certificate.verified_artifacts` 返回。会话等待和重启保留同一份契约及证据。
+
+### 跨周偏好与后台任务
+
+在桌面「用户画像」里，选择「项目 + 任务类型」，填入项目 `A`、任务类型 `weekly_report`、规则 `weekly_report.group_by` 和值 `risk`。同一个键可以设置全局默认值。撤回项目例外后，下一次任务使用匹配的默认值；助手也可以用 `memory_profile(action="withdraw", scope="project_task", keep=["weekly_report.delivery"])` 一次撤回该例外中的整组规则，只保留明确要继续生效的规则。旧版 `user_profile.md` 继续作为自由文本备注，规则及修订号位于 `memory_dir/preferences.db`。两个窗口同时修改同一条记录时，后保存的窗口会收到冲突提示。
+
+定时任务 JSON 可指定 `project_id` 与 `task_kind`。`/scheduler` 显示待答项。用 `/scheduler reply <wait_id> <答复>` 回答指定问题，或用 `/scheduler reply <run_id> <答复>` 回答该次运行当前的问题。重启后继续使用相同标识。详见 [Reflect 使用指南](docs/reflect.md)。
+
+使用真实模型回放合成周报，在独立目录保存交付物和对照报告：
+
+```bash
+python -m zero_agent.evaluation.personal_work --config config.yaml \
+  --workspace /tmp/za-weekly-eval --arm both --no-deliver \
+  --json-out /tmp/za-weekly-eval/result.json
+```
+
+回放会产生模型调用费用。`--list` 仅列出场景。选择 `--rubric judge --judge-backend NAME` 可启用独立裁判。
+
+### 验证并发布候选变更
+
+```bash
+python -m zero_agent.release propose --kind sop --name weekly_report --source ./weekly_report.md
+python -m zero_agent.release show <候选编号>
+python -m zero_agent.release verify <候选编号> --replay-config /path/to/eval-model.yaml
+python -m zero_agent.release release <候选编号> --replay-config /path/to/eval-model.yaml
+python -m zero_agent.release rollback <候选编号>
+```
+
+`propose` 保存候选内容与当前版本的哈希，`release` 核对回放和基础版本。`rollback` 使用发布前备份；目标文件在发布后又被编辑时会提示冲突，以保留这些编辑。
+
+`--replay-config` 指向专供候选验证使用的模型配置，包含 `default_backend` 与 `llm_backends`。候选 Python 在系统沙箱内运行。建议为它配置本地模型接口或单独的评测凭据。
 
 ## 配置
 

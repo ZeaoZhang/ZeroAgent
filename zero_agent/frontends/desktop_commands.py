@@ -128,23 +128,38 @@ def build_hive_prompt(args_text: str = "") -> str:
 
 
 def list_scheduler_tasks() -> list[dict]:
-    """Return configured scheduler task metadata."""
-    out: list[dict] = []
-    task_dir = _ROOT / "sche_tasks"
-    if not task_dir.is_dir():
-        return out
-    for path in sorted(task_dir.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-        out.append({
-            "name": path.stem,
-            "path": str(path),
-            "schedule": data.get("schedule") or data.get("cron") or data.get("every") or "",
-            "enabled": bool(data.get("enabled", True)),
-        })
-    return out
+    """Return configured scheduler task metadata with durable run state.
+
+    The CLI ``/scheduler`` command is the single owner of the task directory
+    and ``enabled`` default; the desktop panel must not drift from it.
+    """
+    from zero_agent.frontends.commands import scheduler_cmd
+
+    return scheduler_cmd.list_scheduler_tasks()
+
+
+def list_waiting_tasks() -> list[dict]:
+    """Return blocked scheduled runs awaiting a human reply."""
+
+    from zero_agent.frontends.commands import scheduler_cmd
+
+    return scheduler_cmd.list_waiting_tasks()
+
+
+def submit_scheduler_reply(
+    task: str,
+    answer: str,
+    *,
+    run_id: str = "",
+    wait_id: str = "",
+) -> tuple[bool, str]:
+    """Queue a reply for exactly one blocked scheduled run/wait."""
+
+    from zero_agent.frontends.commands import scheduler_cmd
+
+    return scheduler_cmd.submit_task_reply(
+        task, answer, run_id=run_id, wait_id=wait_id,
+    )
 
 
 def _scheduler_process() -> tuple[str, int] | None:

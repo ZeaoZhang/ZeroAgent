@@ -183,7 +183,31 @@
         </div>
         <div class="modal-body">
           <div id="memory-settings-error" class="msg-error hidden" role="alert" aria-live="polite"></div>
-          <textarea id="memory-profile-input" class="memory-profile-input" rows="14" spellcheck="false"></textarea>
+          <section class="memory-preferences">
+            <div class="memory-preferences-head">
+              <h4>作用域规则</h4>
+              <p class="modal-subtitle">按项目 / 任务类型生效；同一 key 只采用最具体的一条（项目+任务 &gt; 项目 &gt; 任务 &gt; 全局）。</p>
+            </div>
+            <div id="memory-preferences-list" class="memory-preferences-list"></div>
+            <div class="memory-preference-form">
+              <select id="memory-preference-scope" aria-label="规则作用域">
+                <option value="global">全局</option>
+                <option value="project">项目</option>
+                <option value="task">任务类型</option>
+                <option value="project_task">项目 + 任务类型</option>
+              </select>
+              <input id="memory-preference-project" type="text" placeholder="项目标识（project/project_task）" spellcheck="false">
+              <input id="memory-preference-task" type="text" placeholder="任务类型（task/project_task）" spellcheck="false">
+              <input id="memory-preference-key" type="text" placeholder="规则 key，如 weekly_report.group_by" spellcheck="false">
+              <input id="memory-preference-value" type="text" placeholder="规则值，如 risk" spellcheck="false">
+              <button type="button" class="btn" id="memory-preference-add" disabled>添加/更新规则</button>
+            </div>
+          </section>
+          <div class="memory-profile-section">
+            <h4>自由文本备注</h4>
+            <p class="modal-subtitle">保持原文，不会被自动猜成项目规则。每条修正尽量用上面的作用域规则表达。</p>
+            <textarea id="memory-profile-input" class="memory-profile-input" rows="12" spellcheck="false"></textarea>
+          </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn ghost" id="memory-settings-cancel">取消</button>

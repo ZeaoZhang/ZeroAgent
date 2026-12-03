@@ -288,6 +288,7 @@ def test_run_task_mode_writes_evidence_json(tmp_path) -> None:
             "kind": "execute",
             "summary": "ran check",
             "data_ref": None,
+            "artifact_digests": {},
         }],
     }
 

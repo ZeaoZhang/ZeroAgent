@@ -18,6 +18,7 @@ import sys
 import threading
 from typing import Any, Callable, Optional
 from zero_agent.core.types import TerminalEvent, TerminalStatus
+from zero_agent.reflect.scheduler_state import ScheduledRun
 from zero_agent.runners.agent_runner import _consume_agent_run
 
 logger = logging.getLogger(__name__)
@@ -39,16 +40,24 @@ class ReflectRunner:
         _running: 是否在运行中.
     """
 
-    def __init__(self, agent: Any, module_path: str) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        module_path: str,
+        agent_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
         """初始化 reflect runner.
 
         Args:
             agent: ZeroAgent 实例，必须有 run(task) 方法.
             module_path: reflect 模块文件路径，可以是绝对路径或相对于 cwd 的路径.
+            agent_factory: 可选工厂；每次 durable 定时任务用它创建独立 agent，
+                避免无关运行共享对话/工作状态与检查点.
         """
         self.agent = agent
         self.module_path = os.path.abspath(module_path)
         self.name = os.path.splitext(os.path.basename(self.module_path))[0]
+        self._agent_factory = agent_factory
         self._module: Any = None
         self._mtime: float = 0.0
         self._running = False
@@ -151,14 +160,14 @@ class ReflectRunner:
         if on_done_fn is not None:
             on_done_fn(result)
 
-    def _apply_module_write_roots(self) -> None:
+    def _apply_module_write_roots(self, agent: Any = None) -> None:
         """把 reflect 模块声明的 WRITE_ROOTS 注入 agent 配置.
 
         模块可以在 workspace 之外产出报告（例如 ``sche_tasks/done/*.md``）。
         只有模块自己声明过的目录才会进入沙箱可写根与写入门禁白名单。
         """
         roots = getattr(self._module, "WRITE_ROOTS", ())
-        config = getattr(self.agent, "config", None)
+        config = getattr(agent or self.agent, "config", None)
         if not roots or config is None:
             return
         raw_current = getattr(config, "extra_write_roots", None)
@@ -169,15 +178,159 @@ class ReflectRunner:
                 current.append(path)
         config.extra_write_roots = current
 
-    def _run_task(self, task: str) -> TerminalEvent:
-        """Execute one reflect task and retain the typed terminal return."""
-        self._apply_module_write_roots()
-        try:
+    def _build_scheduled_agent(self) -> Optional[Any]:
+        """Create a fresh agent for one scheduled run, when possible.
+
+        Scheduled runs must not inherit another run's conversation, handler
+        working state or pending wait.  A real ``ZeroAgent`` gets a per-run
+        instance built from a shallow config copy; the run's checkpoint session
+        id is the only process-local attribute that must cross over.
+        """
+        if self._agent_factory is not None:
             try:
-                gen = self.agent.run(task, record_activity=False)
-            except TypeError:
-                # Duck-typed agents and existing tests expose run(task) only.
-                gen = self.agent.run(task)
+                return self._agent_factory()
+            except Exception:
+                logger.exception("为定时任务创建独立 agent 失败，回退到共享 agent")
+                return None
+        try:
+            from zero_agent.core.agent import ZeroAgent
+        except Exception:
+            return None
+        if not isinstance(self.agent, ZeroAgent):
+            return None
+        import copy as _copy
+
+        try:
+            return ZeroAgent(config=_copy.copy(self.agent.config))
+        except Exception:
+            logger.exception("为定时任务创建独立 agent 失败，回退到共享 agent")
+            return None
+
+    def _restore_scheduled_checkpoint(self, run: ScheduledRun, agent: Any) -> bool:
+        """Restore the durable checkpoint that belongs to one scheduled run.
+
+        Each scheduled run owns a checkpoint session id, so a waiting run can
+        be resumed without touching checkpoints of unrelated runs.
+        """
+
+        config = getattr(agent, "config", None)
+        sessions_dir = getattr(config, "sessions_dir", None) if config is not None else None
+        if not sessions_dir:
+            logger.error("无法恢复 %s: agent 缺少 sessions_dir", run.task_id)
+            return False
+        from zero_agent.core import checkpoint as checkpoint_store
+
+        path = checkpoint_store.checkpoint_path(
+            sessions_dir,
+            run.checkpoint_session_id,
+        )
+        data = checkpoint_store.load(path)
+        if not data:
+            logger.error("无法恢复 %s: 检查点不存在 %s", run.task_id, path)
+            return False
+        restore = getattr(agent, "restore_checkpoint", None)
+        if not callable(restore):
+            logger.error("无法恢复 %s: agent 不支持 restore_checkpoint", run.task_id)
+            return False
+        try:
+            restored = bool(restore(data))
+        except Exception:
+            logger.exception("恢复 %s 的检查点失败", run.task_id)
+            return False
+        if not restored:
+            logger.error("恢复 %s 的检查点被拒绝 (session=%s)",
+                         run.task_id, run.checkpoint_session_id)
+        return restored
+
+    def _run_scheduled(self, run: ScheduledRun) -> TerminalEvent:
+        """Execute one durable scheduled run in an isolated agent/checkpoint."""
+
+        base_config = getattr(self.agent, "config", None)
+        previous_session_id: Any = None
+        had_previous = False
+        if base_config is not None and run.checkpoint_session_id:
+            had_previous = hasattr(base_config, "_checkpoint_session_id")
+            previous_session_id = getattr(base_config, "_checkpoint_session_id", None)
+            base_config._checkpoint_session_id = run.checkpoint_session_id
+
+        run_agent = self._build_scheduled_agent()
+        owns_agent = run_agent is not None
+        if run_agent is None:
+            run_agent = self.agent
+        run_config = getattr(run_agent, "config", None)
+        if run_config is not None and run.checkpoint_session_id:
+            run_config._checkpoint_session_id = run.checkpoint_session_id
+        try:
+            if run.kind == "resume":
+                if not self._restore_scheduled_checkpoint(run, run_agent):
+                    return TerminalEvent(
+                        status=TerminalStatus.FAILED,
+                        reason="checkpoint_missing",
+                        text=(
+                            f"无法恢复定时任务 {run.task_id} 的等待检查点 "
+                            f"({run.checkpoint_session_id})"
+                        ),
+                    )
+            else:
+                # Never inherit a pending wait from an unrelated run.
+                clear_pending = getattr(run_agent, "clear_pending_task", None)
+                if callable(clear_pending):
+                    clear_pending()
+            return self._run_task(run, agent=run_agent)
+        finally:
+            if owns_agent:
+                close = getattr(run_agent, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logger.warning("关闭定时任务 agent 失败", exc_info=True)
+            current_config = getattr(self.agent, "config", None)
+            if current_config is not None and run.checkpoint_session_id:
+                if had_previous:
+                    current_config._checkpoint_session_id = previous_session_id
+                else:
+                    try:
+                        del current_config._checkpoint_session_id
+                    except AttributeError:
+                        pass
+
+    def _run_task(self, task: Any, agent: Any = None) -> TerminalEvent:
+        """Execute one reflect task and retain the typed terminal return."""
+        run_agent = agent or self.agent
+        self._apply_module_write_roots(run_agent)
+        scheduled = task if isinstance(task, ScheduledRun) else None
+        kwargs: dict[str, Any] = {"record_activity": False}
+        if scheduled is not None:
+            kwargs.update(
+                expected_artifacts=tuple(scheduled.expected_artifacts or ()),
+                project_id=scheduled.project_id,
+                task_kind=scheduled.task_kind,
+            )
+        try:
+            if scheduled is not None:
+                try:
+                    gen = run_agent.run(task, **kwargs)
+                except TypeError:
+                    # Never drop the expected-artifact contract for a
+                    # scheduled run; only loosen the optional routing kwargs.
+                    try:
+                        gen = run_agent.run(
+                            task,
+                            record_activity=False,
+                            expected_artifacts=kwargs["expected_artifacts"],
+                        )
+                    except TypeError as exc:
+                        return TerminalEvent(
+                            status=TerminalStatus.FAILED,
+                            reason="TypeError",
+                            text=str(exc),
+                        )
+            else:
+                try:
+                    gen = run_agent.run(task, record_activity=False)
+                except TypeError:
+                    gen = run_agent.run(task)
         except Exception as exc:
             return TerminalEvent(
                 status=TerminalStatus.FAILED,
@@ -193,7 +346,7 @@ class ReflectRunner:
         try:
             return _consume_agent_run(gen, on_chunk)
         except KeyboardInterrupt:
-            self.agent.abort()
+            run_agent.abort()
             logger.info("Reflect 任务被中断: %s", task[:80])
             return TerminalEvent(
                 status=TerminalStatus.CANCELLED,
@@ -276,7 +429,10 @@ class ReflectRunner:
 
             # 有任务，执行
             logger.info("Reflect 触发任务: %s", task[:120])
-            result = self._run_task(task)
+            if isinstance(task, ScheduledRun):
+                result = self._run_scheduled(task)
+            else:
+                result = self._run_task(task)
             try:
                 self._call_on_done(result)
             except Exception:

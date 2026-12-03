@@ -35,6 +35,18 @@ def test_open_completion_needs_visible_content() -> None:
     assert cert.reason == "open_answer_completed"
 
 
+def test_reading_material_cannot_deliver_last_weeks_draft(tmp_path) -> None:
+    report = tmp_path / "weekly.md"
+    report.write_text("# Last week's report")
+    contract = TaskContract("week-2", "Save this week's draft", TaskMode.EXECUTING,
+                            expected_artifacts=(str(report),))
+    ledger = EvidenceLedger([EvidenceRecord(1, "file_read", "success", "read", "read notes")])
+    cert, prompt = evaluate_completion(contract, ledger, MockResponse(content="Draft saved."),
+                                       evidence_refs=[1], plan_remaining=None, plan_verify_status="missing")
+    assert cert is None
+    assert str(report) in prompt
+
+
 def test_executing_completion_requires_explicit_evidence_refs() -> None:
     cert, prompt = evaluate_completion(
         _contract(TaskMode.EXECUTING),

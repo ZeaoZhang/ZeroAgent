@@ -148,6 +148,10 @@ def _inject_project_context(request: Any, ctx: dict) -> Any:
         变换后的 LlmRequest；无活跃项目时原样返回.
     """
     name = _active_project(ctx)
+    contract = getattr(ctx.get("handler"), "task_contract", None)
+    if contract is not None and contract.project_id != name:
+        # An unrelated active project must not override a scheduled or restored task.
+        return request
     if not name:
         return request
 
@@ -197,6 +201,8 @@ def setup(ctx: Any) -> None:
     Args:
         ctx: 插件上下文（ExtensionContext）.
     """
+
+    ctx.service("active_project", lambda: _active_project(_hook_context(ctx)))
 
     @ctx.on_llm_request
     def inject(request: Any) -> Any:

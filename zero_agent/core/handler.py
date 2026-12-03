@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Generator, Optional
 
+from zero_agent.core.artifacts import changed_outputs, fingerprint, normalize_paths
 from zero_agent.core.completion import evaluate_completion, successful_evidence_refs
 from zero_agent.core.completion_gate import CompletionGate, CompletionGateAction
 from zero_agent.core.types import (
@@ -142,6 +145,19 @@ class BaseHandler:
         return self.task_contract.mode is TaskMode.PLAN
 
 
+    def do_declare_outputs(self, args: dict, response: Any) -> StepOutcome:
+        """Add workspace outputs without allowing the model to relax a caller's contract."""
+        try:
+            paths = normalize_paths(args.get("paths"), self.cwd)
+            root = Path(self.cwd).resolve()
+            if not paths or any(not Path(path).resolve().is_relative_to(root) for path in paths):
+                raise ValueError("Declare output files inside the workspace")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return StepOutcome({"status": "error", "error": str(exc)})
+        combined = tuple(dict.fromkeys((*self.task_contract.expected_artifacts, *paths)))
+        self.task_contract = replace(self.task_contract, expected_artifacts=combined)
+        return StepOutcome({"status": "success", "expected_artifacts": combined})
+
     def enter_plan_mode(self, plan_path: str) -> str:
         """进入 plan mode，追踪 plan.md 清单完成进度.
 
@@ -153,12 +169,7 @@ class BaseHandler:
         Returns:
             plan_path.
         """
-        self.task_contract = TaskContract(
-            task_id=self.task_contract.task_id,
-            user_request=self.task_contract.user_request,
-            mode=TaskMode.PLAN,
-            plan_path=plan_path,
-        )
+        self.task_contract = replace(self.task_contract, mode=TaskMode.PLAN, plan_path=plan_path)
         self.plan_verify_status = "missing"
         self.max_turns = 120
         print(f"[Info] Entered plan mode with plan file: {plan_path}")
@@ -381,6 +392,9 @@ class BaseHandler:
                     reason="extension_blocked",
                 )
 
+        before = None
+        if self.task_contract.expected_artifacts and self._evidence_kind_for_tool(tool_name) in {"write", "execute"}:
+            before = {p: fingerprint(p) for p in self.task_contract.expected_artifacts}
         # 门控通过后才把 OPEN 推进到 EXECUTING
         if tool_name != "no_tool":
             self._mark_executing(tool_name)
@@ -390,7 +404,7 @@ class BaseHandler:
         if hasattr(self, method_name):
             method = getattr(self, method_name)
             ret = yield from self._try_call_generator(method, args, response)
-            return self._finalize_tool_dispatch(tool_name, args, ret)
+            return self._finalize_tool_dispatch(tool_name, args, ret, before)
 
         # 2. 回退到 ToolRegistry
         tool_def = self.registry.get(tool_name)
@@ -410,7 +424,7 @@ class BaseHandler:
             else:
                 ret = data
 
-            return self._finalize_tool_dispatch(tool_name, args, ret)
+            return self._finalize_tool_dispatch(tool_name, args, ret, before)
 
         # 3. 未知工具
         yield self._tl(
@@ -498,6 +512,7 @@ class BaseHandler:
 
     def _finalize_tool_dispatch(
         self, tool_name: str, args: Dict[str, Any], ret: Any,
+        before: dict[str, str | None] | None = None,
     ) -> Any:
         """Apply common post-dispatch bookkeeping and notifications."""
         ret = self._apply_tool_protocol_budget(tool_name, ret)
@@ -509,7 +524,7 @@ class BaseHandler:
 
         if self._successful_completion_correction(tool_name, ret):
             self._completion_rejection_count = 0
-        self._record_evidence(tool_name, args, ret)
+        self._record_evidence(tool_name, args, ret, before)
         if isinstance(ret, StepOutcome):
             self._refresh_next_prompt(tool_name, ret, args)
         self._emit_tool_after(tool_name, args, ret)
@@ -535,12 +550,7 @@ class BaseHandler:
             return
         if self.task_contract.mode is not TaskMode.OPEN:
             return
-        self.task_contract = TaskContract(
-            task_id=self.task_contract.task_id,
-            user_request=self.task_contract.user_request,
-            mode=TaskMode.EXECUTING,
-            plan_path=self.task_contract.plan_path,
-        )
+        self.task_contract = replace(self.task_contract, mode=TaskMode.EXECUTING)
 
     def _evidence_kind_for_tool(self, tool_name: str) -> str:
         """Return the declared or built-in evidence kind for a tool."""
@@ -884,6 +894,7 @@ class BaseHandler:
         tool_name: str,
         args: Dict[str, Any],
         outcome: Any,
+        before: dict[str, str | None] | None = None,
     ) -> None:
         """Append one compact evidence record for real tool dispatches."""
 
@@ -911,6 +922,7 @@ class BaseHandler:
             status=status,
             kind=kind,
             summary=summary,
+            artifact_digests=changed_outputs(before) if before and status == "success" else {},
         ))
 
     @staticmethod
@@ -1307,7 +1319,9 @@ class BaseHandler:
         # ——— 3. 定期记忆注入 ———
         elif turn % 10 == 0:
             if self.parent is not None and hasattr(self.parent, "memory"):
-                memory_ctx = self.parent.memory.get_global_memory_context()
+                memory_ctx = self.parent.memory.get_global_memory_context(
+                    project_id=self.task_contract.project_id, task_kind=self.task_contract.task_kind,
+                )
                 if memory_ctx:
                     next_prompt += "\n" + memory_ctx
 

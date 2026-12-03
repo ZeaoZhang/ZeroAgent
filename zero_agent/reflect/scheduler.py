@@ -1,7 +1,25 @@
-import os, json, time as _time, socket as _socket, logging
+"""Scheduled-task reflect module with durable, resumable runs.
+
+The scheduler keeps one ledger entry per scheduled task.  A triggered run gets
+a durable identity (``run_id`` + checkpoint session id), so a run that pauses
+for human approval can be resumed later without rerunning unrelated tasks and
+without duplicating replies.  Waiting runs are never retried by the schedule
+clock.
+
+The module still exposes the legacy reflect contract:
+``INTERVAL`` / ``check() -> str|None`` / ``on_done(result)``.  Fresh triggers
+return a :class:`ScheduledRun`, which is a ``str`` subclass, so older reflect
+modules and tests that only compare strings keep working.
+"""
+
+import os, json, re, time as _time, socket as _socket, logging
 from datetime import datetime, timedelta
 
 from zero_agent.core.config import project_root
+from zero_agent.core.types import TerminalStatus
+from zero_agent.memory.compress_session import batch_process
+from zero_agent.core.config import load_default_config
+from zero_agent.reflect import scheduler_state as _state
 
 # 端口锁：防止重复启动，bind失败时runner会直接崩溃退出
 # reload时mod.__dict__保留_lock，跳过重复绑定
@@ -10,6 +28,12 @@ except NameError:
     _lock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
     _lock_port = int(os.environ.get("ZA_SCHED_LOCK_PORT", "45762"))
     _lock.bind(('127.0.0.1', _lock_port)); _lock.listen(1)
+
+# 进程身份：新进程/热重启后旧 ledger 里的 running 条目说明上个进程已崩溃。
+# try/except 保持 reload 后 token 不变（importlib.reload 复用模块字典）。
+try: _PROCESS_TOKEN
+except NameError:
+    _PROCESS_TOKEN = f"{os.getpid()}:{_time.time_ns()}:{os.urandom(4).hex()}"
 
 INTERVAL = 120
 ONCE = False
@@ -26,6 +50,7 @@ STATE = os.path.join(TASKS, '.state.json')
 # 旧版本把账本写成 state.json，会被 check() 当成任务定义解析；迁移后删除
 _LEGACY_STATE = os.path.join(TASKS, 'state.json')
 _active_task_id = None
+_active_run_id = None
 
 os.makedirs(DONE, exist_ok=True)
 
@@ -138,52 +163,23 @@ def _last_run(tid, done_files):
 
 def _read_ledger(path):
     """读取账本文件；只有形如 {"tasks": {...}} 的内容才算账本，否则 None."""
-    try:
-        with open(path, encoding="utf-8") as fp:
-            data = json.load(fp)
-    except (OSError, ValueError):
-        return None
-    if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
-        return data
-    return None
+    return _state.read_ledger(path)
 
 
 def _load_state():
-    for path in (STATE, _LEGACY_STATE):
-        data = _read_ledger(path)
-        if data is not None:
-            return data
-    return {"tasks": {}}
+    return _state.load_state(TASKS)
 
 
 def _save_state(state):
-    os.makedirs(TASKS, exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(state, fp, ensure_ascii=False, indent=2, sort_keys=True)
-        fp.flush()
-        os.fsync(fp.fileno())
-    os.replace(tmp, STATE)
-    # 旧账本已迁移到 .state.json；只删除确实「像账本」的旧文件，避免误删
-    # 用户名为 state 的任务定义。
-    if _read_ledger(_LEGACY_STATE) is not None:
-        try:
-            os.remove(_LEGACY_STATE)
-        except OSError:
-            pass
+    _state.save_state(state, TASKS)
 
 
 def _task_state(state, tid):
-    return state.setdefault("tasks", {}).setdefault(tid, {})
+    return _state.task_state(state, tid)
 
 
 def _read_task(tid):
-    try:
-        with open(os.path.join(TASKS, f"{tid}.json"), encoding="utf-8") as fp:
-            data = json.load(fp)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _state.read_task(tid, TASKS)
 
 
 def _retry_delay_minutes(task, attempts):
@@ -191,52 +187,304 @@ def _retry_delay_minutes(task, attempts):
     return min(base * (2 ** max(0, attempts - 1)), 360)
 
 
+def _max_retries(task):
+    try:
+        return max(1, int(task.get("max_retries", 3)))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _run_checkpoint_session_id(run_id: str) -> str:
+    """Return the checkpoint identity for one durable scheduled run."""
+
+    return "sched-" + re.sub(r"[^A-Za-z0-9._-]", "_", str(run_id))[:150]
+
+
+def _new_run_id(tid: str, now_ts: float) -> str:
+    """Return a durable, collision-resistant run identity."""
+
+    return f"{tid}-{int(now_ts)}-{os.urandom(4).hex()}"
+
+
+def _report_path(tid: str, now: datetime) -> str:
+    """Return the absolute report path handed to the model."""
+
+    stamp = now.strftime('%Y-%m-%d_%H%M')
+    return os.path.join(DONE, f'{stamp}_{tid}.md')
+
+
+def _fresh_prompt(tid: str, report_path: str, prompt: str) -> str:
+    """Build the historical scheduled-task prompt verbatim."""
+
+    return (
+        f'[定时任务] {tid}\n'
+        f'[报告路径] {report_path}\n\n'
+        f'先读 scheduled_task_sop 了解执行流程，然后执行以下任务：\n\n'
+        f'{prompt}\n\n'
+        f'完成后将执行报告写入 {report_path}。'
+    )
+
+
+def _extract_waiting(result) -> dict:
+    """Extract the human-visible waiting payload from a terminal event."""
+
+    raw = getattr(result, "data", None)
+    data = raw if isinstance(raw, dict) else {}
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    if not isinstance(payload, dict):
+        payload = {}
+    question = str(payload.get("question") or "Waiting for user input")
+    raw_candidates = payload.get("candidates")
+    candidates = [str(item) for item in raw_candidates] if isinstance(raw_candidates, list) else []
+    approval = data.get("approval") if isinstance(data, dict) else None
+    fingerprint = ""
+    if isinstance(approval, dict):
+        fingerprint = str(approval.get("fingerprint") or "")
+    if fingerprint:
+        kind = "approval"
+    elif set(candidates) == {"接受 PARTIAL 并完成", "继续修复"}:
+        kind = "plan_partial_acceptance"
+    else:
+        kind = "ask_user"
+    return {
+        "kind": kind,
+        "question": question,
+        "candidates": candidates,
+        "approval": approval if isinstance(approval, dict) else {},
+        "since": _time.time(),
+    }
+
+
+def _fail_and_schedule_retry(entry, task, repeat: str, now_ts: float, reason: str) -> None:
+    """Mark one run failed and arm its bounded retry backoff."""
+
+    attempts = int(entry.get("attempts") or 1)
+    entry["last_error"] = reason
+    entry["waiting"] = {}
+    entry["wait_id"] = ""
+    entry["owner_pid"] = 0
+    entry["owner_token"] = ""
+    if repeat == "once" and attempts >= _max_retries(task):
+        entry["last_status"] = "gave_up"
+        entry["next_retry_at"] = 0.0
+        _logger.error("GAVE UP %s after %d attempts: %s", task.get("_tid", "?"), attempts, reason)
+        return
+    delay_minutes = _retry_delay_minutes(task, attempts)
+    entry["last_status"] = "failed"
+    entry["next_retry_at"] = now_ts + delay_minutes * 60
+    _logger.warning(
+        "FAILED %s attempts=%d next_retry_in=%dmin: %s",
+        task.get("_tid", "?"), attempts, delay_minutes, reason,
+    )
+
+
+def _recover_running_entry(tid: str, entry: dict, task: dict, now_ts: float) -> bool:
+    """Recover a ``running`` ledger entry when its owning process is gone.
+
+    Returns:
+        True when the entry was rewritten and the state should be saved.
+    """
+
+    if entry.get("last_status") != "running":
+        return False
+    token = str(entry.get("owner_token") or "")
+    if token and token == _PROCESS_TOKEN:
+        return False
+    if token:
+        reason = "scheduler restarted while the run was active"
+    else:
+        # Ledger written before durable ownership existed: keep the historical
+        # timeout-based recovery instead of declaring a live run dead.
+        started = float(entry.get("last_started_at") or 0)
+        timeout = int(task.get("timeout_minutes", 120)) * 60
+        if now_ts - started < timeout:
+            return False
+        reason = "run timed out"
+
+    attempts = int(entry.get("attempts") or 1)
+    repeat = str(task.get("repeat") or "daily")
+    entry["last_finished_at"] = now_ts
+    task = dict(task)
+    task["_tid"] = tid
+    entry["last_status"] = "failed"
+    _fail_and_schedule_retry(entry, task, repeat, now_ts, reason)
+    # _fail_and_schedule_retry logs FAILED; a crash is worth its own line.
+    _logger.warning("CRASH RECOVERED %s attempts=%d: %s", tid, attempts, reason)
+    return True
+
+
 def on_done(result):
-    global _active_task_id
+    """Persist the terminal state of the run launched by ``check()``."""
+
+    global _active_task_id, _active_run_id
     tid = _active_task_id
     if not tid:
         return
+    run_id = _active_run_id
     _active_task_id = None
+    _active_run_id = None
     task = _read_task(tid)
     repeat = str(task.get("repeat") or "daily")
     state = _load_state()
     entry = _task_state(state, tid)
+    if run_id and entry.get("run_id") and str(entry.get("run_id")) != run_id:
+        # A delayed terminal from an older run must not overwrite the current
+        # run's waiting/retry state.
+        _logger.warning("IGNORE stale terminal for %s run=%s current=%s",
+                        tid, run_id, entry.get("run_id"))
+        return
     now_ts = _time.time()
     entry["last_finished_at"] = now_ts
-    from zero_agent.core.types import TerminalStatus
-    completed = getattr(result, "status", None) == TerminalStatus.COMPLETED
-    if completed:
+    status = getattr(result, "status", None)
+    task = dict(task)
+    task["_tid"] = tid
+
+    if status == TerminalStatus.COMPLETED:
         entry["last_status"] = "success"
         entry["next_retry_at"] = 0.0
         # Backoff is per failure streak: a healthy task must not inherit the
         # attempt counter of an earlier incident and jump straight to the cap.
         entry["attempts"] = 0
+        entry["last_error"] = ""
+        entry["waiting"] = {}
+        entry["wait_id"] = ""
+        entry["owner_pid"] = 0
+        entry["owner_token"] = ""
         _logger.info("DONE %s", tid)
+        _state.clear_reply(tid, TASKS)
+    elif status == TerminalStatus.WAITING:
+        # A blocked run is not a failure: never schedule a retry for it and
+        # keep the durable run/checkpoint identity so a reply can resume it.
+        waiting = _extract_waiting(result)
+        epoch = int(entry.get("waiting_epoch") or 0) + 1
+        wait_id = f"{entry.get('run_id') or tid}-w{epoch}"
+        entry["last_status"] = "waiting"
+        entry["next_retry_at"] = 0.0
+        entry["waiting_epoch"] = epoch
+        entry["wait_id"] = wait_id
+        waiting["wait_id"] = wait_id
+        entry["waiting"] = waiting
+        entry["last_error"] = ""
+        entry["owner_pid"] = 0
+        entry["owner_token"] = ""
+        _logger.info(
+            "WAITING %s kind=%s run=%s: %s",
+            tid, waiting.get("kind"), entry.get("run_id"),
+            str(waiting.get("question") or "")[:160],
+        )
     else:
-        attempts = int(entry.get("attempts") or 1)
-        if repeat == "once" and attempts >= int(task.get("max_retries", 3)):
-            entry["last_status"] = "gave_up"
-            entry["next_retry_at"] = 0.0
-            _logger.error("GAVE UP %s after %d attempts", tid, attempts)
-        else:
-            delay_minutes = _retry_delay_minutes(task, attempts)
-            entry["last_status"] = "failed"
-            entry["next_retry_at"] = now_ts + delay_minutes * 60
-            _logger.warning(
-                "FAILED %s attempts=%d next_retry_in=%dmin",
-                tid, attempts, delay_minutes,
-            )
+        reason = str(
+            getattr(result, "reason", "")
+            or getattr(result, "text", "")
+            or (status.value if hasattr(status, "value") else status)
+            or "failed"
+        )
+        _fail_and_schedule_retry(entry, task, repeat, now_ts, reason)
+        _state.clear_reply(tid, TASKS)
     _save_state(state)
+
+
+def _resume_waiting_run(state: dict, now_ts: float):
+    """Return a resume ScheduledRun for the first waiting task with a reply."""
+
+    global _active_task_id, _active_run_id
+    entries = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    waiting_ids = [
+        tid for tid, entry in entries.items()
+        if isinstance(entry, dict) and entry.get("last_status") == "waiting"
+    ]
+    waiting_ids.sort(key=lambda tid: float((entries[tid].get("waiting") or {}).get("since") or 0))
+    for tid in waiting_ids:
+        entry = entries[tid]
+        pending = _state.read_reply(tid, TASKS)
+        if pending is None:
+            continue
+        reply_id = str(pending.get("id") or "")
+        consumed = [str(item) for item in entry.get("consumed_replies") or []]
+        if not reply_id or reply_id in consumed:
+            # Crash between consuming and deleting the inbox file; the reply
+            # must never resume a second time.
+            _state.clear_reply(tid, TASKS)
+            continue
+        pending_run_id = str(pending.get("run_id") or "")
+        entry_run_id = str(entry.get("run_id") or "")
+        if pending_run_id and entry_run_id and pending_run_id != entry_run_id:
+            _logger.warning("DISCARD stale reply for %s run=%s current=%s",
+                            tid, pending_run_id, entry_run_id)
+            _state.clear_reply(tid, TASKS)
+            continue
+        pending_wait_id = str(pending.get("wait_id") or "")
+        entry_wait_id = str(entry.get("wait_id") or "")
+        if pending_wait_id and entry_wait_id and pending_wait_id != entry_wait_id:
+            _logger.warning("DISCARD stale reply for %s wait=%s current=%s",
+                            tid, pending_wait_id, entry_wait_id)
+            _state.clear_reply(tid, TASKS)
+            continue
+        try:
+            pending_epoch = int(pending.get("waiting_epoch") or 0)
+            entry_epoch = int(entry.get("waiting_epoch") or 0)
+        except (TypeError, ValueError):
+            pending_epoch = entry_epoch = 0
+        if pending_epoch and entry_epoch and pending_epoch != entry_epoch:
+            _logger.warning("DISCARD stale reply for %s epoch=%s current=%s",
+                            tid, pending_epoch, entry_epoch)
+            _state.clear_reply(tid, TASKS)
+            continue
+        task = _read_task(tid)
+        report_path = str(
+            entry.get("report_path")
+            or task.get("report_path")
+            or _report_path(tid, datetime.now())
+        )
+        if not os.path.isabs(report_path):
+            report_path = os.path.abspath(report_path)
+
+        # Consume the reply durably before launching the run: a crash after
+        # this point marks the run failed instead of replaying the reply.
+        consumed.append(reply_id)
+        entry["consumed_replies"] = consumed[-_state.MAX_CONSUMED_REPLIES:]
+        entry["last_status"] = "running"
+        entry["last_started_at"] = now_ts
+        entry["last_reply_at"] = now_ts
+        entry["last_error"] = ""
+        entry["owner_pid"] = os.getpid()
+        entry["owner_token"] = _PROCESS_TOKEN
+        _save_state(state)
+        _state.clear_reply(tid, TASKS)
+
+        run_id = entry_run_id or _new_run_id(tid, now_ts)
+        checkpoint_id = str(
+            entry.get("checkpoint_session_id")
+            or _run_checkpoint_session_id(run_id)
+        )
+        entry["run_id"] = run_id
+        entry["checkpoint_session_id"] = checkpoint_id
+        _active_task_id = tid
+        _active_run_id = run_id
+        _save_state(state)
+        _logger.info("RESUME %s run=%s reply=%s", tid, run_id, reply_id)
+        return _state.ScheduledRun(
+            str(pending.get("text") or ""),
+            kind="resume",
+            task_id=tid,
+            run_id=run_id,
+            checkpoint_session_id=checkpoint_id,
+            report_path=report_path,
+            project_id=str(entry.get("project_id") or task.get("project_id") or ""),
+            task_kind=str(entry.get("task_kind") or task.get("task_kind") or ""),
+            expected_artifacts=(report_path,),
+            reply_id=reply_id,
+            wait_id=entry_wait_id,
+        )
+    return None
 
 
 def check():
     # L4 archive cron (silent, every 12h)
-    global _l4_t, _active_task_id
+    global _l4_t, _active_task_id, _active_run_id
     if _time.time() - _l4_t > 43200:
         _l4_t = _time.time()
         try:
-            from zero_agent.memory.compress_session import batch_process
-            from zero_agent.core.config import load_default_config
             cfg = load_default_config()
             raw_dir = os.path.abspath(
                 os.environ.get("ZA_MODEL_RESPONSES_DIR") or cfg.sessions_dir
@@ -253,7 +501,33 @@ def check():
 
     if not os.path.isdir(TASKS): return None
     now = datetime.now()
+    now_ts = _time.time()
     os.makedirs(DONE, exist_ok=True)
+    state = _load_state()
+    recovered = False
+    entries = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    for tid, entry in list(entries.items()):
+        if not isinstance(entry, dict):
+            continue
+        if _recover_running_entry(tid, entry, _read_task(tid), now_ts):
+            recovered = True
+    if recovered:
+        _save_state(state)
+
+    # A reply file only means something while its task is blocked; anything
+    # else is a leftover from a crash between consume and delete.
+    for tid, entry in list(entries.items()):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("last_status") != "waiting" and _state.read_reply(tid, TASKS) is not None:
+            _state.clear_reply(tid, TASKS)
+
+    # Targeted resume first: replies are consumed only for the task named by
+    # the user, and only one run may execute at a time.
+    resumed = _resume_waiting_run(state, now_ts)
+    if resumed is not None:
+        return resumed
+
     done_files = set(os.listdir(DONE))
     for f in sorted(os.listdir(TASKS)):
         if f.startswith('.') or not f.endswith('.json'): continue
@@ -264,29 +538,22 @@ def check():
         except Exception as e:
             _logger.error(f'JSON parse error for {f}: {e}')
             continue
-        if not task.get('enabled', False): continue
+        if not isinstance(task, dict):
+            _logger.error(f'Invalid task payload for {f}: expected object')
+            continue
+        if not _state.task_enabled(task):
+            continue
 
-        state = _load_state()
-        now_ts = _time.time()
         entry = _task_state(state, tid)
+        status = str(entry.get("last_status") or "")
+        # A blocked or live run must never be retriggered by the schedule clock.
+        if status in {"running", "waiting"}:
+            continue
 
         repeat = task.get('repeat', 'daily')
         cron_expr = task.get('cron', '')
 
-        if entry.get("last_status") == "running":
-            started = float(entry.get("last_started_at") or 0)
-            timeout = int(task.get("timeout_minutes", 120)) * 60
-            if now_ts - started < timeout:
-                continue
-            attempts = int(entry.get("attempts") or 1)
-            delay_minutes = _retry_delay_minutes(task, attempts)
-            entry["last_status"] = "failed"
-            entry["next_retry_at"] = now_ts + delay_minutes * 60
-            _logger.warning("STALE RUN %s; retry in %dmin", tid, delay_minutes)
-            _save_state(state)
-            continue
-
-        if repeat == "once" and entry.get("last_status") in {"success", "gave_up"}:
+        if repeat == "once" and status in {"success", "gave_up"}:
             continue
 
         if float(entry.get("next_retry_at") or 0) > now_ts:
@@ -345,21 +612,48 @@ def check():
         if last_success and (now_ts - last_success) < cooldown.total_seconds():
             continue
 
-        # 触发
+        # 触发：分配 durable run identity + 独立 checkpoint session id
+        run_id = _new_run_id(tid, now_ts)
+        checkpoint_id = _run_checkpoint_session_id(run_id)
+        report_path = _report_path(tid, now)
+        prompt_text = task.get('prompt', '')
         _logger.info(f'TRIGGER {tid} (repeat={repeat}, schedule={sched}, '
-                     f'last_run={last})')
-        entry["last_started_at"] = now_ts
-        entry["last_status"] = "running"
-        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                     f'last_run={last}, run={run_id})')
+        previous_finished = float(entry.get("last_finished_at") or 0)
+        attempts = int(entry.get("attempts") or 0) + 1
+        waiting_epoch = int(entry.get("waiting_epoch") or 0)
+        entry.clear()
+        entry.update({
+            "last_started_at": now_ts,
+            "last_finished_at": previous_finished,
+            "last_status": "running",
+            "attempts": attempts,
+            "next_retry_at": 0.0,
+            "run_id": run_id,
+            "checkpoint_session_id": checkpoint_id,
+            "report_path": report_path,
+            "project_id": str(task.get("project_id") or ""),
+            "task_kind": str(task.get("task_kind") or task.get("kind") or ""),
+            "owner_pid": os.getpid(),
+            "owner_token": _PROCESS_TOKEN,
+            "last_error": "",
+            "waiting": {},
+            "wait_id": "",
+            "waiting_epoch": waiting_epoch,
+        })
         _active_task_id = tid
+        _active_run_id = run_id
         _save_state(state)
-        ts = now.strftime('%Y-%m-%d_%H%M')
-        rpt = os.path.join(DONE, f'{ts}_{tid}.md')
-        prompt = task.get('prompt', '')
-        return (f'[定时任务] {tid}\n'
-                f'[报告路径] {rpt}\n\n'
-                f'先读 scheduled_task_sop 了解执行流程，然后执行以下任务：\n\n'
-                f'{prompt}\n\n'
-                f'完成后将执行报告写入 {rpt}。')
+        return _state.ScheduledRun(
+            _fresh_prompt(tid, report_path, prompt_text),
+            kind="start",
+            task_id=tid,
+            run_id=run_id,
+            checkpoint_session_id=checkpoint_id,
+            report_path=report_path,
+            project_id=str(task.get("project_id") or ""),
+            task_kind=str(task.get("task_kind") or task.get("kind") or ""),
+            expected_artifacts=(report_path,),
+        )
 
     return None

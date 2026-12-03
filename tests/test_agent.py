@@ -1802,6 +1802,56 @@ class TestZeroAgentInitialMode:
 
 
 
+def test_draft_certificate_survives_wait_and_rejects_replaced_file(tmp_path, mock_config, monkeypatch):
+    from pathlib import Path
+
+    def call(tool, **arguments):
+        return MockResponse(tool_calls=[MockToolCall(
+            id=f"call_{tool}", function=MockFunction(name=tool, arguments=json.dumps(arguments)),
+        )])
+
+    mock_config.workspace_dir = str(tmp_path / "work")
+    mock_config.memory_dir = str(tmp_path / "memory")
+    mock_config.sessions_dir = str(tmp_path / "sessions")
+    mock_config.extensions_enabled = False
+    mock_config.max_turns = 6
+    report = Path(mock_config.workspace_dir) / "draft.md"
+    responses = [
+        call("code_run", type="python", script="from pathlib import Path\nPath('draft.md').write_text('# Risks')"),
+        call("ask_user", question="Ready for review?", candidates=["Yes"]),
+    ]
+    backend = mock_config.llm_backends["default"]
+    monkeypatch.setattr("zero_agent.core.agent.LLMFactory.create_all_sessions",
+                        lambda _: {"default": _FakeClient(backend, responses)})
+    agent = ZeroAgent(config=mock_config)
+    try:
+        waiting = _exhaust(agent.run("Prepare draft", expected_artifacts=("draft.md",),
+                                     project_id="A", task_kind="weekly_report"))
+        assert waiting.status is TerminalStatus.WAITING
+        assert report.read_text() == "# Risks"
+        checkpoint = Path(agent.last_checkpoint_path).read_text()
+    finally:
+        agent.close()
+
+    responses[:] = [_complete_response("Draft saved", [1])]
+    for modified in (False, True):
+        if modified:
+            report.write_text("# Unrelated replacement")
+        resumed = ZeroAgent(config=mock_config)
+        try:
+            assert resumed.restore_checkpoint(json.loads(checkpoint))
+            terminal = _exhaust(resumed.run("Yes"))
+            if modified:
+                assert terminal.status is not TerminalStatus.COMPLETED
+            else:
+                assert terminal.status is TerminalStatus.COMPLETED
+                assert terminal.certificate.verified_artifacts == (str(report),)
+                assert terminal.certificate.verify_status == "pass"
+                assert resumed.handler.task_contract.project_id == "A"
+        finally:
+            resumed.close()
+
+
 class _FakeClient:
     """Minimal LLM client for ZeroAgent.run() tests."""
 

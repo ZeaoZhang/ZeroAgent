@@ -33,6 +33,9 @@ class TaskContract:
     user_request: str
     mode: TaskMode
     plan_path: Optional[str] = None
+    expected_artifacts: tuple[str, ...] = ()
+    project_id: str = ""
+    task_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class EvidenceRecord:
     kind: Literal["read", "write", "execute", "web", "user", "memory", "verify", "system"]
     summary: str
     data_ref: Optional[str] = None
+    artifact_digests: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -98,6 +102,7 @@ class CompletionCertificate:
     verify_status: Literal["pass", "partial_accepted", "not_required"]
     plan_remaining: Optional[int] = None
     final_text: str = ""
+    verified_artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,11 @@ class TerminalEvent:
     def to_dict(self) -> dict[str, Any]:
         """Serialize the event with stable literal field names."""
 
+        certificate = asdict(self.certificate) if self.certificate else None
+        if certificate is not None:
+            certificate["verified_artifacts"] = list(
+                self.certificate.verified_artifacts
+            )
         return {
             "type": self.type,
             "status": self.status.value,
@@ -124,7 +134,7 @@ class TerminalEvent:
             "data": self.data,
             "turn": self.turn,
             "source": self.source,
-            "certificate": asdict(self.certificate) if self.certificate else None,
+            "certificate": certificate,
         }
 
 
