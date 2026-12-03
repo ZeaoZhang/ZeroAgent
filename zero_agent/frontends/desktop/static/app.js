@@ -3231,9 +3231,13 @@ async function handleContinueCommand(arg) {
   await restoreResumeIndex(index, 'continue');
 }
 
+let schedulerWaiting = [];
+
 function formatSchedulerStatus(data) {
   if (!data?.ok) return data?.error || 'Scheduler status unavailable.';
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  const waiting = Array.isArray(data.waiting) ? data.waiting : [];
+  schedulerWaiting = waiting;
   const lines = [
     `Scheduler: ${data.running ? `running${data.pid ? ` (pid ${data.pid})` : ''}` : 'stopped'}`,
     '',
@@ -3245,20 +3249,66 @@ function formatSchedulerStatus(data) {
     for (const task of tasks) {
       const state = task.enabled ? 'enabled' : 'disabled';
       const schedule = task.schedule || 'no schedule';
-      lines.push(`- ${task.name}: ${state}, ${schedule}`);
+      const run = task.status ? `, ${task.status}` : '';
+      lines.push(`- ${task.name}: ${state}, ${schedule}${run}`);
     }
   }
-  lines.push('', 'Commands: /scheduler start');
+  if (waiting.length) {
+    lines.push('', 'Waiting for reply:');
+    for (const item of waiting) {
+      const queued = item.pending_reply ? ' (reply queued)' : '';
+      lines.push(
+        `- ${item.name} run=${item.run_id || '?'} wait=${item.wait_id || '?'} ` +
+        `[${item.kind}]${queued}: ${item.question || ''}`,
+      );
+    }
+  }
+  lines.push('', 'Commands: /scheduler start | /scheduler reply <task> [run-id] <answer>');
   return lines.join('\n');
 }
 
+async function ensureSchedulerWaiting(task) {
+  let item = schedulerWaiting.find((entry) => entry.name === task);
+  if (item) return item;
+  const status = await window.zeroAgent.rpc('scheduler/status', {});
+  schedulerWaiting = Array.isArray(status?.waiting) ? status.waiting : [];
+  return schedulerWaiting.find((entry) => entry.name === task) || null;
+}
+
 async function handleSchedulerCommand(arg) {
-  const action = (arg || '').trim().toLowerCase();
-  if (!action) {
+  const raw = (arg || '').trim();
+  if (!raw) {
     const status = await window.zeroAgent.rpc('scheduler/status', {});
     showSystem(formatSchedulerStatus(status));
     return;
   }
+  const replyMatch = raw.match(/^reply\s+(\S+)\s+([\s\S]+)$/i);
+  if (replyMatch) {
+    const task = replyMatch[1];
+    let rest = replyMatch[2].trim();
+    const item = await ensureSchedulerWaiting(task);
+    let runId = item?.run_id || '';
+    let waitId = item?.wait_id || '';
+    // A user may paste the run id/wait id explicitly; only the current id is
+    // consumed as an id, everything else is the answer text.
+    const token = rest.split(/\s+/, 1)[0];
+    if (token && (token === runId || token === waitId)) {
+      if (token === waitId) waitId = token;
+      const remainder = rest.slice(token.length).trim();
+      if (remainder) rest = remainder;
+    }
+    const result = await window.zeroAgent.rpc('scheduler/reply', {
+      task,
+      answer: rest,
+      run_id: runId,
+      wait_id: waitId,
+    });
+    showSystem(result?.message || result?.error || 'Scheduler reply requested.');
+    const status = await window.zeroAgent.rpc('scheduler/status', {});
+    showSystem(formatSchedulerStatus(status));
+    return;
+  }
+  const action = raw.toLowerCase();
   if (action === 'start') {
     const result = await window.zeroAgent.rpc('scheduler/start', {});
     showSystem(result?.message || result?.error || 'Scheduler start requested.');
@@ -3266,7 +3316,7 @@ async function handleSchedulerCommand(arg) {
     showSystem(formatSchedulerStatus(status));
     return;
   }
-  showSystem('Usage: /scheduler or /scheduler start');
+  showSystem('Usage: /scheduler, /scheduler start, or /scheduler reply <task> [run-id] <answer>');
 }
 
 async function handleSlash(cmd) {

@@ -56,9 +56,11 @@ State JSON 格式:
 
 ### scheduler.py — 定时任务
 
-`INTERVAL = 120`。默认扫描当前工作目录下 `./sche_tasks/` 的 JSON 任务文件，
+`INTERVAL = 120`。默认扫描项目根目录下 `./sche_tasks/` 的 JSON 任务文件，
 也可通过 `ZA_SCHED_TASKS_DIR` 指定可写运行目录。按 schedule 时间触发。
 支持 repeat: `once/daily/weekday/weekly/monthly/every_Nh/every_Nm`。
+任务必须显式写 `"enabled": true` 才会被调度；缺省 `enabled` 视为关闭
+（CLI 与桌面面板使用同一默认值，避免意外启动历史遗留任务）。
 
 任务 JSON 格式:
 ```json
@@ -66,9 +68,22 @@ State JSON 格式:
   "enabled": true,
   "repeat": "daily",
   "schedule": "09:00",
-  "prompt": "每日站会纪要..."
+  "prompt": "每日站会纪要...",
+  "project_id": "可选-任务所属项目",
+  "task_kind": "可选-任务类型"
 }
 ```
+
+每次触发都会在 `.state.json` 里分配一个持久的 `run_id` 和独立的
+checkpoint session id，并把绝对报告路径作为 `expected_artifacts` 传给
+`ZeroAgent.run()`。因此：
+
+- 任务等待人工答复（`WAITING`）时不会被定时器重试，也不会被后续无关任务覆盖检查点。
+- 用 `/scheduler reply <task> [run-id] <answer>`（或 `/scheduler waiting` 里显示的
+  `wait-id`）只恢复指定任务的具体提问；回复绑定 run id / wait id 与等待轮次，重复提交幂等，
+  旧面板对同一任务新一轮提问的过期回复会被拒绝。
+- 进程重启后，旧的 `running` 条目会按崩溃恢复（记录 `last_error`、保留 `attempts` 并进入退避重试），等待中的任务继续等待自己的回复。
+- 审批类等待仍使用原有审批语义，回复只作为待答任务的用户输入，不会被调度器自动批准。
 
 ### agent_team_worker.py — BBS 协作
 

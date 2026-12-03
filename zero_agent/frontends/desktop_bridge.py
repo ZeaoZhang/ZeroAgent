@@ -3226,15 +3226,38 @@ async def scheduler_status_handler(request):
     try:
         from zero_agent.frontends import desktop_commands
         tasks = desktop_commands.list_scheduler_tasks()
+        waiting = desktop_commands.list_waiting_tasks()
         running = desktop_commands.running_services()
         return json_ok({
             "ok": True,
             "tasks": tasks,
+            "waiting": waiting,
             "running": "reflect/scheduler.py" in running,
             "pid": running.get("reflect/scheduler.py"),
         })
     except Exception as e:
         return json_ok({"ok": False, "error": f"Failed to read scheduler: {type(e).__name__}: {e}"}, status=500)
+
+
+async def scheduler_reply_handler(request):
+    try:
+        from zero_agent.frontends import desktop_commands
+        data = await read_json(request)
+        task = str(data.get("task") or data.get("name") or "").strip()
+        answer = str(data.get("answer") or "").strip()
+        run_id = str(data.get("run_id") or data.get("runId") or "").strip()
+        wait_id = str(data.get("wait_id") or data.get("waitId") or "").strip()
+        ok, message = desktop_commands.submit_scheduler_reply(
+            task, answer, run_id=run_id, wait_id=wait_id,
+        )
+        waiting = desktop_commands.list_waiting_tasks()
+        return json_ok({
+            "ok": ok,
+            "message": message,
+            "waiting": waiting,
+        }, status=200 if ok else 400)
+    except Exception as e:
+        return json_ok({"ok": False, "error": f"Failed to reply to scheduler: {type(e).__name__}: {e}"}, status=500)
 
 
 async def scheduler_start_handler(request):
@@ -3949,6 +3972,7 @@ def create_app(
     )
     app.router.add_get("/scheduler", scheduler_status_handler)
     app.router.add_post("/scheduler/start", scheduler_start_handler)
+    app.router.add_post("/scheduler/reply", scheduler_reply_handler)
     app.router.add_get("/history/sessions", history_sessions_handler)
     app.router.add_post("/history/resume", history_resume_handler)
     app.router.add_get("/sessions", list_sessions_handler)

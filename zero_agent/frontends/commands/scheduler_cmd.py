@@ -1,6 +1,8 @@
 """Scheduler slash command — reflect task & service management.
 
-/scheduler              → list reflect tasks, scheduler tasks, running services
+/scheduler               → list reflect tasks, scheduled runs, waiting replies
+/scheduler waiting       → list blocked runs and their questions
+/scheduler reply <task> [run-id] <answer> → resume only that run/question
 /scheduler start <name>  → start a reflect task as a detached process
 /scheduler stop <name>   → stop a running service by name or pid
 """
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from zero_agent.core.config import project_root
+from zero_agent.reflect import scheduler_state as scheduler_state_mod
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -87,27 +90,40 @@ def list_reflect_tasks() -> list[dict[str, str]]:
 
 
 def list_scheduler_tasks(tasks_dir: str = "") -> list[dict[str, Any]]:
-    """Return [{name, path, schedule, enabled}] for sche_tasks/*.json files.
+    """Return task metadata plus durable run state for sche_tasks/*.json.
+
+    The directory and ``enabled`` default come from
+    :mod:`zero_agent.reflect.scheduler_state`, the same source the scheduler
+    and desktop bridge use.
 
     Args:
         tasks_dir: Override path to sche_tasks dir; empty uses the default.
     """
-    out: list[dict[str, Any]] = []
-    sd = Path(tasks_dir) if tasks_dir else _SCHE_TASKS_DIR
-    if not sd.is_dir():
-        return out
-    for p in sorted(sd.glob("*.json")):
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-        out.append({
-            "name": p.stem,
-            "path": str(p),
-            "schedule": data.get("schedule") or data.get("cron") or data.get("every") or "",
-            "enabled": bool(data.get("enabled", True)),
-        })
-    return out
+    root = tasks_dir or str(scheduler_state_mod.scheduler_tasks_dir())
+    return scheduler_state_mod.list_tasks(root)
+
+
+def list_waiting_tasks(tasks_dir: str = "") -> list[dict[str, Any]]:
+    """Return blocked scheduled runs awaiting a human reply."""
+
+    root = tasks_dir or str(scheduler_state_mod.scheduler_tasks_dir())
+    return scheduler_state_mod.list_waiting(root)
+
+
+def submit_task_reply(
+    task: str,
+    answer: str,
+    tasks_dir: str = "",
+    *,
+    run_id: str = "",
+    wait_id: str = "",
+) -> tuple[bool, str]:
+    """Queue a reply for exactly one blocked scheduled run/wait."""
+
+    root = tasks_dir or str(scheduler_state_mod.scheduler_tasks_dir())
+    return scheduler_state_mod.submit_reply(
+        task, answer, root, run_id=run_id, wait_id=wait_id,
+    )
 
 
 def list_services() -> list[dict[str, Any]]:
@@ -311,8 +327,9 @@ def handle(args: str, agent: Any) -> str:
     Returns:
         Display string, or "" when handled via side-effect prints.
     """
-    parts = args.strip().split()
-    action = parts[0].lower() if parts else ""
+    raw = args.strip()
+    action, _, remainder = raw.partition(" ")
+    action = action.lower()
 
     if not action:
         # /scheduler — list status
@@ -336,9 +353,26 @@ def handle(args: str, agent: Any) -> str:
             for t in sched_tasks:
                 status = "✓" if t["enabled"] else "✗"
                 sched_str = f" @ {t['schedule']}" if t.get("schedule") else ""
-                lines.append(f"  [{status}] {t['name']}{sched_str}")
+                run_status = str(t.get("status") or "")
+                suffix = f"  [{run_status}]" if run_status else ""
+                lines.append(f"  [{status}] {t['name']}{sched_str}{suffix}")
         else:
             lines.append("  (no tasks configured)")
+
+        # Blocked runs
+        waiting = list_waiting_tasks()
+        lines.append("")
+        lines.append("═══ Waiting For Reply ═══")
+        if waiting:
+            for item in waiting:
+                queued = " (reply queued)" if item.get("pending_reply") else ""
+                lines.append(
+                    f"  {item['name']}  run={item.get('run_id')} wait={item.get('wait_id')} "
+                    f"[{item.get('kind')}]{queued}\n"
+                    f"    {item.get('question')}"
+                )
+        else:
+            lines.append("  (none)")
 
         # Running services
         lines.append("")
@@ -352,27 +386,71 @@ def handle(args: str, agent: Any) -> str:
 
         return "\n".join(lines)
 
+    elif action == "reply":
+        task, _, rest = remainder.partition(" ")
+        task = task.strip()
+        rest = rest.strip()
+        if not task or not rest:
+            return "Usage: /scheduler reply <task> [run-id] <answer>"
+        run_id = ""
+        wait_id = ""
+        answer = rest
+        token, sep, tail = rest.partition(" ")
+        if sep:
+            waiting = next(
+                (item for item in list_waiting_tasks() if item.get("name") == task),
+                None,
+            )
+            if waiting is not None and token == waiting.get("run_id"):
+                run_id = token
+                answer = tail.strip()
+            elif waiting is not None and token == waiting.get("wait_id"):
+                wait_id = token
+                answer = tail.strip()
+        if not answer:
+            return "Usage: /scheduler reply <task> [run-id] <answer>"
+        ok, msg = submit_task_reply(
+            task, answer, run_id=run_id, wait_id=wait_id,
+        )
+        return f"{'✓' if ok else '✗'} {msg}"
+
+    elif action == "waiting":
+        waiting = list_waiting_tasks()
+        if not waiting:
+            return "No scheduled runs are waiting for a reply."
+        lines = ["═══ Waiting For Reply ═══"]
+        for item in waiting:
+            queued = " (reply queued)" if item.get("pending_reply") else ""
+            lines.append(
+                f"  {item['name']}  run={item.get('run_id')} wait={item.get('wait_id')} "
+                f"[{item.get('kind')}]{queued}\n"
+                f"    {item.get('question')}"
+            )
+        return "\n".join(lines)
+
     elif action == "start":
-        if len(parts) < 2:
+        target = remainder.strip().split()[0] if remainder.strip() else ""
+        if not target:
             return "Usage: /scheduler start <name>\n  name = reflect stem (e.g. 'scheduler') or 'bots/telegram_app.py'"
-        target = parts[1]
         ok, msg = start_service(target)
         print(f"  {'✓' if ok else '✗'} {msg}")
         return ""
 
     elif action == "stop":
-        if len(parts) < 2:
+        target = remainder.strip().split()[0] if remainder.strip() else ""
+        if not target:
             return "Usage: /scheduler stop <name>\n  name = reflect stem or service name from 'running services' list"
-        target = parts[1]
         ok, msg = stop_service(target)
         print(f"  {'✓' if ok else '✗'} {msg}")
         return ""
 
     elif action == "help":
         return (
-            "/scheduler              — list reflect tasks, scheduler tasks, running services\n"
-            "/scheduler start <name>  — start a reflect task (e.g. 'scheduler', 'goal_mode')\n"
-            "/scheduler stop <name>   — stop a running service by name"
+            "/scheduler                 — list reflect tasks, scheduled runs, waiting replies\n"
+            "/scheduler waiting         — list blocked runs with run-id/wait-id and questions\n"
+            "/scheduler reply <task> [run-id] <answer> — resume only that run/question\n"
+            "/scheduler start <name>    — start a reflect task (e.g. 'scheduler')\n"
+            "/scheduler stop <name>     — stop a running service by name"
         )
 
     else:

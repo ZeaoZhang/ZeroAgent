@@ -137,6 +137,8 @@
         return http('/scheduler');
       case 'scheduler/start':
         return http('/scheduler/start', { method: 'POST', body: params || {} });
+      case 'scheduler/reply':
+        return http('/scheduler/reply', { method: 'POST', body: params || {} });
       case 'memory/profile/get':
         return http('/memory/profile');
       case 'memory/profile/save':
