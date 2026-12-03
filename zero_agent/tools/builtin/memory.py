@@ -110,7 +110,9 @@ def register_memory_tools(registry: ToolRegistry, config: AgentConfig) -> None:
         name="memory_profile",
         description=_t(
             "管理用户画像与作用域偏好。用户明确纠正一条长期规则时，用 action=set 按 "
-            "key 替换旧值；撤回用 withdraw + key，不需要记住原句。scope=project_task "
+            "key 替换旧值；撤回单条规则用 withdraw + key。用户撤回某项目的整个例外时，"
+            "用 withdraw 并省略 key（可传 keep 保留仍需生效的规则），不要只删记得住的一条。"
+            "scope=project_task "
             "表示“仅该项目+该任务类型”（例如 A 项目周报），优先级 project_task > "
             "project > task > global，注入时只保留同一 key 最具体的一条。"
             "add/remove 仅用于维护画像中的自由文本（section 分段）；作用域不明的"
@@ -162,8 +164,17 @@ def register_memory_tools(registry: ToolRegistry, config: AgentConfig) -> None:
                 "key": {
                     "type": "string",
                     "description": _t(
-                        "稳定规则名，例如 weekly_report.group_by。",
-                        "Stable rule key, e.g. weekly_report.group_by.",
+                        "稳定规则名，例如 weekly_report.group_by；撤回整个项目/任务例外时省略。",
+                        "Stable rule key, e.g. weekly_report.group_by; omit to withdraw the whole project/task exception.",
+                        lang,
+                    ),
+                },
+                "keep": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _t(
+                        "省略 key 整组撤回时，需要保留的规则 key。",
+                        "Rule keys to retain when withdrawing a whole scope.",
                         lang,
                     ),
                 },
@@ -399,14 +410,25 @@ def _make_memory_profile_handler(config: AgentConfig):
             if action in {"set", "withdraw"}:
                 scope = str(args.get("scope") or "global").strip()
                 key = str(args.get("key") or "").strip()
+                contract = getattr(handler, "task_contract", None)
+                task_id = str(getattr(contract, "task_id", "") or "")
+                source = f"agent:{task_id}" if task_id else "agent"
+                if action == "withdraw" and not key:
+                    if scope == "global":
+                        return {"status": "error", "msg": "global scope requires an explicit key"}
+                    keep = args.get("keep") or []
+                    if not isinstance(keep, list):
+                        return {"status": "error", "msg": "keep must be an array of keys"}
+                    removed = manager.withdraw_scope_preferences(
+                        scope=scope, project_id=project_id, task_kind=task_kind, keep=keep,
+                    )
+                    yield f"[Info] Withdrew {len(removed)} scoped preferences.\n"
+                    return {"status": "success", "removed": [p.to_dict() for p in removed]}
                 if not key:
                     return {"status": "error", "msg": "key is required"}
                 expected_revision = _parse_expected_revision(
                     args.get("expected_revision"),
                 )
-                contract = getattr(handler, "task_contract", None)
-                task_id = str(getattr(contract, "task_id", "") or "")
-                source = f"agent:{task_id}" if task_id else "agent"
                 if action == "set":
                     value = args.get("value")
                     if value is None or not str(value).strip():

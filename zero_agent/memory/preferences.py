@@ -394,6 +394,47 @@ class PreferenceStore:
             conn.close()
         return removed
 
+    def withdraw_scope(
+        self,
+        *,
+        scope: str,
+        project_id: str,
+        task_kind: str,
+        keep: Iterable[str] = (),
+    ) -> list[Preference]:
+        """Remove every rule in one exact scope except explicitly kept keys.
+
+        A user correction often creates several rules (for example a grouping
+        rule and its category list). Withdrawing "that exception" must remove
+        the whole set in one transaction, not only the rule the model recalls.
+        """
+        scope_name, pid, kind, token = normalize_scope(scope, project_id, task_kind)
+        kept = {normalize_key(key) for key in keep}
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT scope, project_id, task_kind, key, value, revision, source, updated_at "
+                "FROM preferences WHERE scope = ? AND project_id = ? AND task_kind = ?",
+                (scope_name, pid, kind),
+            ).fetchall()
+            removed = [_row_to_preference(row) for row in rows if row["key"] not in kept]
+            if not removed:
+                raise PreferenceNotFound(token, "*")
+            conn.executemany(
+                "DELETE FROM preferences WHERE scope = ? AND project_id = ? "
+                "AND task_kind = ? AND key = ?",
+                [(scope_name, pid, kind, pref.key) for pref in removed],
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return removed
+
     # ——— profile revision ledger ———
     def read_counter(self, name: str) -> int:
         if not os.path.exists(self.path):

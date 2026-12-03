@@ -123,7 +123,9 @@ class ScriptedClient:
                     "memory_profile",
                     action="withdraw",
                     scope="project_task",
-                    key="weekly_report.group_by",
+                    project_id="A",
+                    task_kind="weekly_report",
+                    keep=["weekly_report.delivery"],
                 )
             elif "记住以后" in user:
                 self._last_tool_name = "memory_profile"

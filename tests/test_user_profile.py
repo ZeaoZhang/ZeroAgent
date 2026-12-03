@@ -342,6 +342,44 @@ def test_withdrawing_exception_restores_global_rule(tmp_path) -> None:
         )
 
 
+def test_withdrawing_scope_removes_sibling_rules_but_keeps_explicit_ones(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    for key, value in (
+        ("weekly_report.group_by", "risk"),
+        ("weekly_report.risk_categories", "进度风险,质量风险,资源风险"),
+        ("weekly_report.delivery", "draft_only"),
+    ):
+        manager.set_preference(
+            scope="project_task",
+            project_id="A",
+            task_kind="weekly_report",
+            key=key,
+            value=value,
+        )
+    manager.set_preference(
+        scope="project_task",
+        project_id="B",
+        task_kind="weekly_report",
+        key="weekly_report.group_by",
+        value="risk",
+    )
+
+    removed = manager.withdraw_scope_preferences(
+        scope="project_task",
+        project_id="A",
+        task_kind="weekly_report",
+        keep=["weekly_report.delivery"],
+    )
+
+    assert {pref.key for pref in removed} == {
+        "weekly_report.group_by", "weekly_report.risk_categories",
+    }
+    remaining = {(pref.project_id, pref.key) for pref in manager.list_preferences()}
+    assert remaining == {
+        ("A", "weekly_report.delivery"), ("B", "weekly_report.group_by"),
+    }
+
+
 def test_long_legacy_profile_does_not_hide_scoped_rule(tmp_path) -> None:
     manager = _manager(tmp_path)
     manager.write_user_profile(

@@ -20,7 +20,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from zero_agent.core.exceptions import ConfigError
 from zero_agent.memory.preferences import (
@@ -417,6 +417,22 @@ class MemoryManager:
             task_kind=task_kind,
             key=key,
             expected_revision=expected_revision,
+        )
+
+    def withdraw_scope_preferences(
+        self,
+        *,
+        scope: str,
+        project_id: str = "",
+        task_kind: str = "",
+        keep: Iterable[str] = (),
+    ) -> list[Preference]:
+        """Retract one project/task exception while preserving named rules."""
+        return self._preferences.withdraw_scope(
+            scope=scope,
+            project_id=project_id,
+            task_kind=task_kind,
+            keep=keep,
         )
 
     def _lang_suffix(self) -> str:
