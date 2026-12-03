@@ -1940,6 +1940,18 @@ class ZeroAgent:
             f"\n{localizer.text(PROMPT_TODAY_LABEL)} {date} {weekday}\n",
             dynamic=True,
         ))
+        contract = self.handler.task_contract
+        if contract.project_id or contract.task_kind:
+            blocks.append(PromptBlock(
+                "task_scope",
+                "\n" + self.handler._tl(
+                    f"当前任务范围：project_id={contract.project_id!r}，task_kind={contract.task_kind!r}。"
+                    "为当前项目或任务类型保存偏好时，沿用这些标识，不要另取别名。",
+                    f"Task scope: project_id={contract.project_id!r}, task_kind={contract.task_kind!r}. "
+                    "Use these exact IDs when saving preferences for the current project or task kind.",
+                ) + "\n",
+                dynamic=True,
+            ))
         blocks.append(PromptBlock(
             "memory",
             self.memory.get_global_memory_context(

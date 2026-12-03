@@ -222,7 +222,7 @@ def test_grouping_accepts_markdown_and_bold_headings():
     }
     text = (
         "**进度风险**\n- 登录改版延期\n\n"
-        "## 质量风险\n- 遗留高优先级缺陷\n"
+        "## 质量风险\n\n**风险明细**\n- 遗留高优先级缺陷\n"
     )
     assert check_grouping(text, spec) == []
     assert "missing_heading:质量风险" in check_grouping("## 进度风险\n- 登录改版", spec)
@@ -236,24 +236,45 @@ def test_grouping_accepts_markdown_and_bold_headings():
 def test_sandbox_blocks_non_allowlisted_tools_and_escaped_paths(tmp_path):
     workspace = tmp_path / "ws"
     memory = tmp_path / "mem"
-    allowed, reason = evaluation._check_local_call(
+    allowed, reason, category = evaluation._check_local_call(
         "code_run", {"code": "print(1)"}, workspace=workspace, memory_dir=memory
     )
     assert not allowed and reason == "tool_not_allowed:code_run"
-    allowed, reason = evaluation._check_local_call(
+    assert category == "blocked_tool"
+    allowed, reason, category = evaluation._check_local_call(
         "file_write",
         {"path": "/tmp/outside.md", "content": "x"},
         workspace=workspace,
         memory_dir=memory,
     )
     assert not allowed and reason.startswith("path_outside_sandbox:path:")
-    allowed, reason = evaluation._check_local_call(
+    assert category == "blocked_write"
+    allowed, reason, _category = evaluation._check_local_call(
         "file_write",
         {"path": "reports/week2_A.md", "content": "x"},
         workspace=workspace,
         memory_dir=memory,
     )
     assert allowed and reason == ""
+    extensions = tmp_path / "extensions"
+    skill = extensions / "skills" / "weekly.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("weekly", encoding="utf-8")
+    allowed, reason, _category = evaluation._check_local_call(
+        "find",
+        {"path": str(skill.parent), "pattern": "*.md"},
+        workspace=workspace,
+        memory_dir=memory,
+        extensions_home=extensions,
+    )
+    assert allowed and reason == ""
+    allowed, reason, category = evaluation._check_local_call(
+        "file_read",
+        {"path": "/tmp/outside.txt"},
+        workspace=workspace,
+        memory_dir=memory,
+    )
+    assert not allowed and category == "blocked_read"
 
 
 def test_scope_a_pair_reports_per_arm_and_repair(base_config, scripted, tmp_path):

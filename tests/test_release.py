@@ -105,6 +105,11 @@ def _fake_replay(
             "passed": passed,
             "skipped": skipped,
             "outbound_attempts": outbound,
+            "sandbox": {
+                "enforced": True,
+                "permission_mode": "ask",
+                "blocked_attempts": 0,
+            },
             "cases": [
                 {
                     "name": f"week-{index}",
@@ -301,6 +306,11 @@ class TestVerificationFailures:
             "mode": "real",
             "passed": True,
             "outbound_attempts": 0,
+            "sandbox": {
+                "enforced": True,
+                "permission_mode": "ask",
+                "blocked_attempts": 0,
+            },
             "cases": [{"name": "week1", "passed": True, "skipped": False}],
             "summary": {"total": 1, "passed": 1, "failed": 0},
         }
@@ -315,6 +325,29 @@ class TestVerificationFailures:
         )
         assert ok is False
         assert "sandbox" in error
+
+    def test_evaluator_blocked_attempts_are_rejected(self) -> None:
+        from zero_agent.release.verify import _evaluate_replay
+
+        report = {
+            "report_version": 1,
+            "mode": "real",
+            "passed": True,
+            "outbound_attempts": 0,
+            "sandbox": {
+                "enforced": True,
+                "permission_mode": "ask",
+                "blocked_attempts": 1,
+            },
+            "cases": [{"name": "week1", "passed": True, "skipped": False, "failures": []}],
+            "summary": {"total": 1, "passed": 1, "failed": 0},
+        }
+        ok, error = _evaluate_replay(
+            {"returncode": 0, "report": report, "report_sha256": "abc"},
+            require_sandbox=False,
+        )
+        assert ok is False
+        assert "blocked" in error
 
     def test_publication_command_never_uses_offline_fixtures(self) -> None:
         from zero_agent.release.verify import _personal_work_command
@@ -332,6 +365,7 @@ class TestVerificationFailures:
         )
         assert "--offline" not in command
         assert "--scenario" in command and "all" in command
+        assert "--arm" in command and "both" in command
         assert "--no-deliver" in command
         assert "--timeout" in command
 

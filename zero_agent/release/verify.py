@@ -519,6 +519,13 @@ def _evaluate_replay(
         return False, "behavior replay was skipped"
     if report.get("passed") is not True:
         return False, "behavior replay did not pass"
+    report_sandbox = report.get("sandbox")
+    if not isinstance(report_sandbox, dict) or report_sandbox.get("enforced") is not True:
+        return False, "behavior replay report does not confirm evaluator sandbox enforcement"
+    if str(report_sandbox.get("permission_mode") or "") != "ask":
+        return False, "behavior replay evaluator sandbox is not in ask mode"
+    if int(report_sandbox.get("blocked_attempts") or 0) != 0:
+        return False, "behavior replay recorded blocked/outbound attempts"
     if "outbound_attempts" not in report:
         return False, "behavior replay report omits outbound_attempts"
     if int(report.get("outbound_attempts") or 0) != 0:

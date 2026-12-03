@@ -518,13 +518,14 @@ def _run_on_agent(
         if isinstance(attempts, list)
         else []
     )
+    terminal_data = terminal.data if terminal is not None and isinstance(terminal.data, dict) else None
     return {
         "prompt": prompt,
         "status": terminal.status.value if terminal else ("timeout" if "exceeded" in error else "error"),
         "reason": terminal.reason if terminal else error,
         "text": terminal.text if terminal else "",
-        "data": terminal.data if terminal else None,
-        "waiting_question": _waiting_question(terminal.data) if terminal else "",
+        "data": terminal_data,
+        "waiting_question": _waiting_question(terminal_data),
         "certificate": terminal.to_dict().get("certificate") if terminal else None,
         "elapsed_ms": elapsed_ms,
         "usage": _usage(agent),
@@ -679,14 +680,18 @@ def _artifact_observation(
 # ---------------------------------------------------------------------------
 
 
-def _headings(text: str) -> list[tuple[int, str]]:
+def _headings(text: str, expected: list[str]) -> list[tuple[int, str]]:
     headings: list[tuple[int, str]] = []
     offset = 0
     for line in text.splitlines(keepends=True):
         raw = line.rstrip("\r\n")
-        match = _HEADING.match(raw) or _BOLD_HEADING.match(raw)
+        match = _HEADING.match(raw)
         if match:
             headings.append((offset, match.group("text").strip()))
+        else:
+            bold = _BOLD_HEADING.match(raw)
+            if bold and any(_heading_matches(bold.group("text"), pattern) for pattern in expected):
+                headings.append((offset, bold.group("text").strip()))
         offset += len(line)
     return headings
 
@@ -708,10 +713,14 @@ def _heading_matches(heading: str, pattern: str) -> bool:
 def check_grouping(text: str, spec: dict[str, Any]) -> list[str]:
     """Deterministically verify required sections and item placement."""
 
-    headings = _headings(text)
+    required_patterns = [
+        str(required.get("pattern") if isinstance(required, dict) else required)
+        for required in spec.get("require_headings") or []
+    ]
+    heading_patterns = required_patterns + [str(pattern) for pattern in spec.get("forbid_headings") or []]
+    headings = _headings(text, heading_patterns)
     failures: list[str] = []
-    for required in spec.get("require_headings") or []:
-        pattern = str(required.get("pattern") if isinstance(required, dict) else required)
+    for pattern in required_patterns:
         if not any(_heading_matches(heading, pattern) for _, heading in headings):
             failures.append(f"missing_heading:{pattern}")
     for assignment in spec.get("assignments") or []:
@@ -1437,6 +1446,12 @@ def run_scenarios(
                         "arm": arm_name,
                         **attempt,
                     })
+                for attempt in phase.get("blocked_read_attempts") or []:
+                    all_blocked_reads.append({
+                        "scenario": scenario["name"],
+                        "arm": arm_name,
+                        **attempt,
+                    })
             cases.append(result)
 
     repairs = _repairs(cases)
@@ -1484,13 +1499,17 @@ def run_scenarios(
         },
         "outbound_attempts": len(all_outbound),
         "outbound_attempt_details": all_outbound,
+        "blocked_read_attempts": len(all_blocked_reads),
+        "blocked_read_attempt_details": all_blocked_reads,
         "sandbox": {
             "enforced": True,
             "permission_mode": "ask",
             "safe_tools": sorted(_SAFE_TOOL_NAMES),
             "path_roots": [str(workspace_root), str(root)],
+            "read_only_roots": [str(extensions)],
             "plugin_side_effects": "prompt_blocks_and_llm_request_only",
             "blocked_attempts": len(all_outbound),
+            "blocked_read_attempts": len(all_blocked_reads),
         },
         "artifacts": _artifact_index(cases),
         "summary": summary,
@@ -1541,6 +1560,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         )
     lines.extend([
         f"- Outbound/blocked attempts: {report.get('outbound_attempts', 0)}",
+        f"- Informational blocked reads: {report.get('blocked_read_attempts', 0)}",
         f"- Rubric: {rubric.get('status', 'not_requested')}"
         + (f" ({rubric['reason']})" if rubric.get("reason") else ""),
     ])
