@@ -11,15 +11,23 @@ MemoryManager: 管理文件式分层记忆（L0-L4），提供系统提示词增
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
 import sqlite3
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Iterator, Optional
 
 from zero_agent.core.exceptions import ConfigError
+from zero_agent.memory.preferences import (
+    Preference,
+    PreferenceConflict,
+    PreferenceStore,
+)
 from zero_agent.utils.files import display_path, project_root
 
 

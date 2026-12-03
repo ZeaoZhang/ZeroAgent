@@ -59,6 +59,7 @@ zero-agent-acp = "zero_agent.frontends.acp_bridge:main"
 zero-agent-tui = "zero_agent.frontends.tui:main"
 zero-agent-launcher = "zero_agent.frontends.launcher:main"
 zero-agent-memory-eval = "zero_agent.evaluation.memory:main"
+zero-agent-work-eval = "zero_agent.evaluation.personal_work:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]
@@ -79,6 +80,7 @@ packages = [
     "zero_agent.tools.builtin",
     "zero_agent.memory",
     "zero_agent.evaluation",
+    "zero_agent.release",
     "zero_agent.runners",
     "zero_agent.utils",
     "zero_agent.utils.skill_search",

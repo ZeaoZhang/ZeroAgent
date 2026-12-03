@@ -79,9 +79,7 @@ checkpoint session id，并把绝对报告路径作为 `expected_artifacts` 传�
 `ZeroAgent.run()`。因此：
 
 - 任务等待人工答复（`WAITING`）时不会被定时器重试，也不会被后续无关任务覆盖检查点。
-- 用 `/scheduler reply <task> [run-id] <answer>`（或 `/scheduler waiting` 里显示的
-  `wait-id`）只恢复指定任务的具体提问；回复绑定 run id / wait id 与等待轮次，重复提交幂等，
-  旧面板对同一任务新一轮提问的过期回复会被拒绝。
+- 用 `/scheduler reply <wait-id> <answer>` 恢复指定问题，或用 `/scheduler reply <run-id> <answer>` 回答该次运行当前的问题。`/scheduler waiting` 列出两个标识。重复提交不会再次执行，已结束问题的 `wait-id` 会被拒绝。
 - 进程重启后，旧的 `running` 条目会按崩溃恢复（记录 `last_error`、保留 `attempts` 并进入退避重试），等待中的任务继续等待自己的回复。
 - 审批类等待仍使用原有审批语义，回复只作为待答任务的用户输入，不会被调度器自动批准。
 

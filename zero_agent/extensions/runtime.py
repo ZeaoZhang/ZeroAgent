@@ -142,6 +142,10 @@ def discover(home: Optional[Path | str] = None) -> List[Tuple[str, Path, bool]]:
     for entry in sorted(extensions_dir.iterdir(), key=lambda item: item.name):
         if entry.name.startswith(("_", ".")):
             continue
+        # Candidate releases live outside extensions/ by default; if a custom
+        # layout nests them here, never treat staged code as a loadable plugin.
+        if entry.name == "candidate_releases":
+            continue
         if entry.is_file() and entry.suffix == ".py":
             found.append((entry.stem, entry, False))
         elif entry.is_dir():
@@ -312,6 +316,22 @@ class ExtensionRuntime:
             path, is_package = discovered[name]
             loaded = name in self._loaded
             signature = self._plugin_signature(path, is_package)
+            # Activation boundary: a staged plugin whose bytes were copied into
+            # extensions/ without a verified release must not load, even in
+            # permission_mode=full (this path has no tool gate).
+            from zero_agent.release.guard import unverified_plugin_error
+
+            guard_error = unverified_plugin_error(path, home=self.home)
+            if guard_error:
+                if loaded and not self.unload_owner(name):
+                    loaded = False
+                self._signatures[name] = signature
+                report["failed"][name] = guard_error
+                _logger.warning(
+                    "%s %s 被候选发布守卫阻止: %s",
+                    "重载" if loaded else "加载", name, guard_error,
+                )
+                continue
             if not force and self._signatures.get(name) == signature:
                 continue
             if loaded and not self.unload_owner(name):

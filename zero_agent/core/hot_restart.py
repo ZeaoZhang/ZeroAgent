@@ -98,20 +98,43 @@ def file_signature(path: Optional[Path]) -> str:
     ).hexdigest()
 
 
-def validate_core(root: Optional[Path] = None) -> tuple[bool, str]:
+def validate_core(
+    root: Optional[Path] = None,
+    *,
+    candidate_home: Optional[Path | str] = None,
+) -> tuple[bool, str]:
     """Validate that the changed core code can be imported before restarting.
 
-    Two cheap layers: ``compile()`` every module (catches syntax errors in
-    modules the import smoke test may not touch), then an import smoke test in
-    a short-lived subprocess (catches import-time errors).
+    Layers: an unverified-candidate guard (activation boundary), ``compile()``
+    for every module, then an import smoke test in a short-lived subprocess.
+
+    The guard blocks a restart when a staged core candidate's bytes were copied
+    into live ``zero_agent`` without going through ``python -m zero_agent.release
+    release``. It only compares content hashes, so an intentional developer edit
+    is untouched unless it is byte-identical to an unreleased candidate.
 
     Args:
         root: 包目录；默认当前 ``zero_agent`` 包.
+        candidate_home: 候选存储的扩展 home；默认从 ``ZA_RELEASE_HOME`` 与
+            ``config.yaml`` 推断.
 
     Returns:
         ``(True, "")`` 或 ``(False, 人类可读错误)``.
     """
     base = (root or _default_root()).resolve()
+    # 生效边界：未验证候选内容不能借核心热重启进入 live。只在 live 包或
+    # 调用方显式给出 candidate_home 时检查，避免临时校验目录误扫用户家目录。
+    if candidate_home is not None or base == _default_root().resolve():
+        from zero_agent.release.guard import unverified_core_change
+
+        project_root = base.parent if base == _default_root().resolve() else None
+        error = unverified_core_change(
+            base,
+            candidate_home=candidate_home,
+            project_root_path=project_root,
+        )
+        if error:
+            return False, error
     for path in _signature_files(base):
         try:
             source = path.read_text(encoding="utf-8")
@@ -154,6 +177,29 @@ def validate_core(root: Optional[Path] = None) -> tuple[bool, str]:
         tail = (result.stderr or result.stdout or "").strip()[-2000:]
         return False, tail or f"import check exited with {result.returncode}"
     return True, ""
+
+
+def _startup_activation_guard() -> None:
+    """Abort start-up when unverified assistant core bytes are live.
+
+    The candidate store lives outside discovery, so normal start-up never loads
+    it. This guard catches the bypass where assistant tool writes (or a manual
+    copy of staged bytes) already replaced live core before this process
+    imported the modules.
+    """
+
+    try:
+        from zero_agent.release.guard import unverified_core_change
+    except Exception:  # noqa: BLE001 - 发布模块不可用时保持原有启动行为
+        return
+    error = unverified_core_change(_default_root())
+    if error:
+        raise RuntimeError(
+            "refusing to start with unverified self-modification: " + error
+        )
+
+
+_startup_activation_guard()
 
 
 def _desktop_fallback_module() -> str:

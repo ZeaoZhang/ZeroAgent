@@ -64,6 +64,7 @@ def build(config: Any, lang: str = "zh") -> str:
     memory = _resolve(getattr(config, "memory_dir", "")) or "./memory"
     sops = display_path(os.path.join(memory, "sops"), project)
     core_root = display_path(str(Path(hot_restart.__file__).resolve().parents[1]), project)
+    candidate_root = display_path(os.path.join(home, "candidate_releases"), project)
     sessions_dir = _resolve(getattr(config, "sessions_dir", "")) or "./workspace/sessions"
     sessions_db = display_path(os.path.join(sessions_dir, "sessions.sqlite3"), project)
     sandbox = str(getattr(config, "sandbox_mode", "auto") or "auto")
@@ -101,6 +102,16 @@ def build(config: Any, lang: str = "zh") -> str:
             f"- Core code: {core_root}/**/*.py — compile + import checked, then a checkpoint and "
             "os.execv hot restart resumes the task (max 5 restarts per 10 min). Run tests before "
             "restarting.\n"
+            f"- Candidate releases: when YOU infer an SOP/plugin/core change (rather than the user "
+            f"explicitly asking for a preference edit), stage it under {candidate_root}/<id>/ with "
+            "`python -m zero_agent.release propose --kind sop|plugin|core ...`; that directory is "
+            "outside skill/plugin discovery, so normal reload and startup never activate it. "
+            "`verify` runs relevant tests plus isolated behavior replay with the genuine candidate "
+            "sources (pass `--replay-config` with a dedicated replay backend; live config/plugins/"
+            "credentials are not copied into the sandbox); `release` re-verifies, compares the "
+            "recorded base hashes and applies atomically (also in full mode); `rollback` restores "
+            "the last-good backup. Direct user/developer edits to live files keep using the normal "
+            "reload path.\n"
             f"- Permissions: {mode}; {_mode_note_en(config)}.\n"
             f"- Sandbox: code_run is {sandbox}-sandboxed, writable only in workspace and temp dirs.\n"
             "- Floor (always on, no approval): system dirs, credentials, user data (~/Documents, "
@@ -125,6 +136,13 @@ def build(config: Any, lang: str = "zh") -> str:
         "用 session_history 工具直接查询（list/read/search），不要导出 txt 再读，也不要猜路径。\n"
         f"- 核心代码：{core_root}/**/*.py —— 先做语法 + 子进程 import 校验，再写检查点并 "
         "os.execv 热重启续跑（同一任务 10 分钟最多 5 次）。改完先跑测试再重启。\n"
+        f"- 候选发布：助手自行推断（不是用户明确要求改偏好）的 SOP/插件/核心改动，先用 "
+        f"`python -m zero_agent.release propose --kind sop|plugin|core ...` 暂存到 "
+        f"{candidate_root}/<id>/；该目录不在技能/插件扫描路径内，普通重载与启动都不会加载。"
+        "`verify` 在隔离副本上用真实候选源码跑相关测试与行为回放（用 `--replay-config` "
+        "指定专用 replay 后端；live 配置/插件/凭据不会复制进沙箱）；`release` 会重新校验、"
+        "比对基础哈希后原子应用（full 模式同样执行）；`rollback` 恢复上一版备份。"
+        "用户/开发者直接改 live 文件仍走现有热更新路径。\n"
         f"- 权限：{mode}；{_mode_note_zh(config)}。\n"
         f"- 沙箱：code_run 运行在 {sandbox} 沙箱内，只能写 workspace 与临时目录。\n"
         "- 底线（常开、无审批）：系统目录、凭据目录、用户数据目录（~/Documents ~/Desktop "

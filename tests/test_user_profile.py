@@ -464,15 +464,7 @@ def test_memory_profile_tool_set_withdraw_scoped(tmp_path) -> None:
             except StopIteration as stop:
                 return stop.value
 
-    def run_without_handler(args):
-        gen = tool.handler(args, None, None)
-        while True:
-            try:
-                next(gen)
-            except StopIteration as stop:
-                return stop.value
-
-    assert run_without_handler({
+    assert run({
         "action": "set", "scope": "global",
         "key": "weekly_report.group_by", "value": "person",
     })["status"] == "success"

@@ -2,14 +2,13 @@
 
 /scheduler               → list reflect tasks, scheduled runs, waiting replies
 /scheduler waiting       → list blocked runs and their questions
-/scheduler reply <task> [run-id] <answer> → resume only that run/question
+/scheduler reply <run-id-or-wait-id> <answer> → resume only that run/question
 /scheduler start <name>  → start a reflect task as a detached process
 /scheduler stop <name>   → stop a running service by name or pid
 """
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -17,7 +16,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from zero_agent.core.config import project_root
 from zero_agent.reflect import scheduler_state as scheduler_state_mod
 
 # ---------------------------------------------------------------------------
@@ -25,7 +23,6 @@ from zero_agent.reflect import scheduler_state as scheduler_state_mod
 _PKG_DIR = Path(__file__).resolve().parents[2]  # zero_agent/ package dir
 _ROOT = _PKG_DIR.parent  # repo root (for sche_tasks/)
 _REFLECT_DIR = _PKG_DIR / "reflect"
-_SCHE_TASKS_DIR = _ROOT / "sche_tasks"
 _BOTS_DIR = _PKG_DIR / "extensions" / "builtin" / "channels" / "providers"
 
 # ---------------------------------------------------------------------------
@@ -387,31 +384,10 @@ def handle(args: str, agent: Any) -> str:
         return "\n".join(lines)
 
     elif action == "reply":
-        task, _, rest = remainder.partition(" ")
-        task = task.strip()
-        rest = rest.strip()
-        if not task or not rest:
-            return "Usage: /scheduler reply <task> [run-id] <answer>"
-        run_id = ""
-        wait_id = ""
-        answer = rest
-        token, sep, tail = rest.partition(" ")
-        if sep:
-            waiting = next(
-                (item for item in list_waiting_tasks() if item.get("name") == task),
-                None,
-            )
-            if waiting is not None and token == waiting.get("run_id"):
-                run_id = token
-                answer = tail.strip()
-            elif waiting is not None and token == waiting.get("wait_id"):
-                wait_id = token
-                answer = tail.strip()
-        if not answer:
-            return "Usage: /scheduler reply <task> [run-id] <answer>"
-        ok, msg = submit_task_reply(
-            task, answer, run_id=run_id, wait_id=wait_id,
-        )
+        target, _, answer = remainder.partition(" ")
+        if not target or not answer.strip():
+            return "Usage: /scheduler reply <run-id-or-wait-id> <answer>"
+        ok, msg = submit_task_reply("", answer, wait_id=target)
         return f"{'✓' if ok else '✗'} {msg}"
 
     elif action == "waiting":
@@ -448,7 +424,7 @@ def handle(args: str, agent: Any) -> str:
         return (
             "/scheduler                 — list reflect tasks, scheduled runs, waiting replies\n"
             "/scheduler waiting         — list blocked runs with run-id/wait-id and questions\n"
-            "/scheduler reply <task> [run-id] <answer> — resume only that run/question\n"
+            "/scheduler reply <run-id-or-wait-id> <answer> — resume a waiting run\n"
             "/scheduler start <name>    — start a reflect task (e.g. 'scheduler')\n"
             "/scheduler stop <name>     — stop a running service by name"
         )

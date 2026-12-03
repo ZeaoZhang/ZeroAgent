@@ -311,6 +311,7 @@ def test_scheduler_cmd_reply_and_status_use_the_same_state(
             "alpha": {
                 "last_status": "waiting",
                 "run_id": "run-1",
+                "wait_id": "run-1-w1",
                 "waiting_epoch": 1,
                 "waiting": {
                     "kind": "approval",
@@ -327,11 +328,12 @@ def test_scheduler_cmd_reply_and_status_use_the_same_state(
     assert listing[0]["status"] == "waiting"
     assert scheduler_cmd.list_waiting_tasks()[0]["kind"] == "approval"
 
-    message = scheduler_cmd.handle("reply alpha 批准", None)
+    assert "✗" in scheduler_cmd.handle("reply run-1-w0 批准", None)
+    message = scheduler_cmd.handle("reply run-1-w1 批准", None)
     assert "✓" in message
     assert (tasks / "replies" / "alpha.json").is_file()
     assert "待" not in message  # queued, not approved
 
-    duplicate = scheduler_cmd.handle("reply alpha 批准", None)
+    duplicate = scheduler_cmd.handle("reply run-1 批准", None)
     assert "✗" in duplicate
     assert "already queued" in duplicate

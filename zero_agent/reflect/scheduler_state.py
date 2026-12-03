@@ -318,14 +318,25 @@ def submit_reply(
     answer = str(answer or "").strip()
     run_id = str(run_id or "").strip()
     wait_id = str(wait_id or "").strip()
-    if not tid or not answer:
-        return False, "Usage: /scheduler reply <task> [run-id] <answer>"
+    if not (tid or run_id or wait_id) or not answer:
+        return False, "Usage: /scheduler reply <run-id-or-wait-id> <answer>"
     root = scheduler_tasks_dir(tasks_dir)
     state = load_state(root)
     entries = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     entry = entries.get(tid) if isinstance(entries, dict) else None
+    if not tid:
+        target = wait_id or run_id
+        for task_name, item in entries.items():
+            if not isinstance(item, dict):
+                continue
+            if target == item.get("wait_id"):
+                tid, entry, wait_id = task_name, item, target
+                break
+            if target == item.get("run_id"):
+                tid, entry, run_id, wait_id = task_name, item, target, ""
+                break
     if not isinstance(entry, dict):
-        return False, f"No scheduled run state for {tid}."
+        return False, f"No scheduled run state for {tid or wait_id or run_id}."
     status = str(entry.get("last_status") or "")
     if status != "waiting":
         return False, f"{tid} is not waiting for a reply (status={status or 'idle'})."

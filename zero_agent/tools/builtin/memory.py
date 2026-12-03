@@ -352,12 +352,12 @@ def _remove_profile_line(profile: str, section: str, text: str) -> str | None:
 def _resolve_scope_ids(args: Dict[str, Any], handler: Any) -> tuple[str, str]:
     """Use explicit args first, then the stable per-task contract."""
     contract = getattr(handler, "task_contract", None)
-    project_id = str(
-        args.get("project_id") or getattr(contract, "project_id", "") or ""
-    ).strip()
-    task_kind = str(
-        args.get("task_kind") or getattr(contract, "task_kind", "") or ""
-    ).strip()
+    scope = str(args.get("scope") or "global").strip().lower()
+    listing = args.get("action") == "list"
+    project_default = getattr(contract, "project_id", "") if listing or scope in {"project", "project_task", "project+task"} else ""
+    task_default = getattr(contract, "task_kind", "") if listing or scope in {"task", "project_task", "project+task"} else ""
+    project_id = str(args.get("project_id") or project_default or "").strip()
+    task_kind = str(args.get("task_kind") or task_default or "").strip()
     return project_id, task_kind
 
 
