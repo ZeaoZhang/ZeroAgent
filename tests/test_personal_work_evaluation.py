@@ -137,7 +137,7 @@ class ScriptedClient:
                     key="weekly_report.group_by",
                     value="risk",
                 )
-            elif "先向我确认" in user:
+            elif "先向我询问" in user:
                 self._last_tool_name = "ask_user"
                 response = _tool("ask_user", question="请提供本周风险清单。")
             else:
