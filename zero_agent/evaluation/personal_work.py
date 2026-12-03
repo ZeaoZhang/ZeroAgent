@@ -726,8 +726,11 @@ def check_grouping(text: str, spec: dict[str, Any]) -> list[str]:
     for assignment in spec.get("assignments") or []:
         token = str(assignment.get("token") or "")
         pattern = str(assignment.get("heading") or "")
+        # Authors sometimes separate a fact's subject and predicate with a colon.
+        parts = re.split(r"[ \t:：]+|(?<=[\u3400-\u9fff])(?=[\u3400-\u9fff])", token)
+        fact_pattern = r"[ \t:：]*".join(map(re.escape, parts))
         positions = [
-            match.start() for match in re.finditer(re.escape(token), text, re.IGNORECASE)
+            match.start() for match in re.finditer(fact_pattern, text, re.IGNORECASE)
         ] if token else []
         if not positions:
             failures.append(f"missing_item:{token}")

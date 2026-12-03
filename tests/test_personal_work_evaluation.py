@@ -222,7 +222,7 @@ def test_grouping_accepts_markdown_and_bold_headings():
     }
     text = (
         "**进度风险**\n- 登录改版延期\n\n"
-        "## 质量风险\n\n**风险明细**\n- 遗留高优先级缺陷\n"
+        "## 质量风险\n\n**风险明细**\n- 遗留高优先级：缺陷\n"
     )
     assert check_grouping(text, spec) == []
     assert "missing_heading:质量风险" in check_grouping("## 进度风险\n- 登录改版", spec)
