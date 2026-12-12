@@ -83,6 +83,47 @@ checkpoint session id，并把绝对报告路径作为 `expected_artifacts` 传�
 - 进程重启后，旧的 `running` 条目会按崩溃恢复（记录 `last_error`、保留 `attempts` 并进入退避重试），等待中的任务继续等待自己的回复。
 - 审批类等待仍使用原有审批语义，回复只作为待答任务的用户输入，不会被调度器自动批准。
 
+#### 运行预算与报告投递
+
+`/scheduler` 显示每个任务最近一次的执行、报告验证和投递状态；
+`/scheduler runs` 查看近期运行和仍待核对的投递，`/scheduler runs <任务名>` 按任务筛选。
+任务名是 JSON 文件名去掉 `.json`。执行成功不代表文件已经送达。
+
+可选字段 `budget_seconds` 限制每次运行的执行时间。等待用户答复不计时，
+恢复后只使用剩余时间。取消或耗尽预算不会触发本次任务的失败重试。
+中止采用协作方式，正在进行的外部操作可能要等到调用返回才结束。
+
+默认只在本地保存报告。需要主动投递时，在**调度器进程**的环境中配置目标别名，
+并在任务 JSON 中显式选择 `send`。例如（请替换为自己的 ID）：
+
+```bash
+export ZA_SCHED_DELIVERY_TARGETS='{"owner":{"channel":"telegram","account_id":"123456","chat_id":"789012"}}'
+```
+
+```json
+{
+  "enabled": true,
+  "repeat": "weekday",
+  "schedule": "09:00",
+  "prompt": "整理今天的待办，只生成报告，不自行发送。",
+  "budget_seconds": 600,
+  "delivery": {"mode": "send", "target": "owner"}
+}
+```
+
+使用现有渠道凭据。渠道须处于连接状态，收件人须显式列入对应的允许名单，
+仅配置 `*` 不够。不要把令牌、密钥或任意 URL 写入投递目标。
+
+| channel | account_id | chat_id（仅私聊） |
+| --- | --- | --- |
+| `telegram` | Bot 的数字 ID | 已主动联系 Bot 的用户 ID |
+| `feishu` | 应用 ID（`cli_…`） | 同应用的用户 Open ID（`ou_…`） |
+| `discord` | Bot 用户 ID | 接收者用户 ID，不是频道 ID |
+
+- 只投递本次验证过、发送时仍匹配摘要的 Markdown 报告，最大 8 MiB。停用任务、撤销授权、更换目标或文件变更会阻止补发。`draft` 只禁止调度器自动投递，不约束任务自身调用其他外部工具。
+- 平台明确未接收的暂时性错误会在 2、4、8 分钟后随调度检查重试，最多尝试四次，不重新执行模型。`sent` 表示平台确认或人工核实，不代表用户已读。
+- `unknown` 表示发送中断或回执不确定。先核对目标会话，再从 `/scheduler runs` 复制尝试编号和运行 ID。已收到时运行 `/scheduler resolve <attempt> <run_id> sent`。只有确定未收到时才运行 `/scheduler resolve <attempt> <run_id> unsent`。调度器会忽略已经过期的确认，重复提交也不会重复授权。
+
 ### agent_team_worker.py — BBS 协作
 
 `INTERVAL = 60`。轮询 BBS API 获取新帖，有新任务时返回协作 prompt。

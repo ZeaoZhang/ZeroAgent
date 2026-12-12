@@ -46,11 +46,11 @@ def evaluate_completion(
     mode = _task_mode(contract.mode)
     final_text = _visible_text(response) if final_text is None else final_text.strip()
     blocker = _completion_blocker(response, final_text)
+    receipts: dict[str, str] = {}
     if contract.expected_artifacts:
         selected, error = _select_evidence(_records(ledger), evidence_refs)
         if error:
             return None, error
-        receipts = {}
         for record in selected:
             if _record_status(record) == "success":
                 receipts.update(_record_get(record, "artifact_digests") or {})
@@ -69,6 +69,7 @@ def evaluate_completion(
         return _certificate(
             contract,
             ledger,
+            receipts=receipts,
             reason="open_answer_completed",
             verify_status="not_required",
             plan_remaining=plan_remaining,
@@ -85,6 +86,7 @@ def evaluate_completion(
             return _certificate(
                 contract,
                 ledger,
+                receipts=receipts,
                 reason="plan_verified",
                 verify_status="partial_accepted" if status == "partial_accepted" else "pass",
                 plan_remaining=plan_remaining,
@@ -117,6 +119,7 @@ def evaluate_completion(
     return _certificate(
         contract,
         ledger,
+        receipts=receipts,
         reason="execution_evidence_satisfied",
         verify_status=verify_status,
         plan_remaining=plan_remaining,
@@ -176,6 +179,7 @@ def _certificate(
     contract: TaskContract,
     ledger: EvidenceLedger,
     *,
+    receipts: dict[str, str],
     reason: str,
     verify_status: str,
     plan_remaining: Optional[int],
@@ -190,6 +194,7 @@ def _certificate(
         plan_remaining=plan_remaining,
         final_text=final_text,
         verified_artifacts=contract.expected_artifacts,
+        artifact_digests={path: receipts[path] for path in contract.expected_artifacts},
     )
 
 

@@ -10,6 +10,7 @@ def _drive(monkeypatch, answers, secret="synthetic-audit-marker"):
     remaining = list(answers)
     written = []
 
+    monkeypatch.setattr(configure, "platform", "linux")
     monkeypatch.setattr(configure, "getpass", lambda _prompt="": secret)
     monkeypatch.setattr(
         configure,

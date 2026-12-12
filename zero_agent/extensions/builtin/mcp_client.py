@@ -3,11 +3,10 @@
 设计约束（见 ``docs/extension-design.md`` 第七节）:
 
 - 单文件 ``~/.zeroagent/mcp.json``，使用社区标准的 ``mcpServers`` 键.
-- 靠字段形状判断传输方式：有 ``command`` → stdio；有 ``url`` → HTTP（首版未实现）.
-- 支持 ``${ENV_NAME}`` 环境变量替换，凭据只放环境变量.
+- 靠字段形状判断传输方式：有 ``command`` → stdio；有 ``url`` → Streamable HTTP.
+- 支持 ``${ENV_NAME}`` 环境变量替换和远端 OAuth.
 - 工具名统一加前缀 ``mcp__<server>__<tool>``，避免与内置工具重名.
-- **不依赖 MCP SDK**：stdio 传输直接按 newline-delimited JSON-RPC 手写，
-  因此未配置 MCP 时进程内不需要任何额外依赖.
+- 不依赖 MCP SDK；两种传输共用工具发现、选择和注册逻辑.
 """
 
 from __future__ import annotations
@@ -16,13 +15,18 @@ import atexit
 import json
 import logging
 import os
-import re
 import queue
+import re
+import shutil
 import subprocess
 import threading
 import time
+from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from zero_agent.extensions.mcp_errors import McpError
+
 
 _logger = logging.getLogger("zero_agent.extensions.mcp")
 
@@ -53,26 +57,97 @@ def _close_all() -> None:
 atexit.register(_close_all)
 
 
-def _expand_env(value: Any) -> Any:
+class _HttpConfig(dict):
+    """Carry substituted credential values alongside effective remote settings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sensitive_values: set[str] = set()
+
+
+def _expand_env(value: Any, *, strict: bool, secrets: set[str] | None = None) -> Any:
     """递归替换字符串中的 ``${ENV}``.
 
     Args:
         value: 任意 JSON 值.
 
     Returns:
-        替换后的值；未设置的环境变量替换为空串.
+        替换后的值；本地配置允许空值，远程配置不降级成匿名访问.
     """
     if isinstance(value, str):
 
         def repl(match: re.Match[str]) -> str:
-            return os.environ.get(match.group(1), "")
+            result = os.environ.get(match.group(1), "")
+            if strict and not result:
+                raise McpError("missing MCP environment variable")
+            if secrets is not None:
+                secrets.add(result)
+            return result
 
         return _ENV_PATTERN.sub(repl, value)
     if isinstance(value, list):
-        return [_expand_env(item) for item in value]
+        return [_expand_env(item, strict=strict, secrets=secrets) for item in value]
     if isinstance(value, dict):
-        return {key: _expand_env(item) for key, item in value.items()}
+        return {
+            key: _expand_env(item, strict=strict, secrets=secrets)
+            for key, item in value.items()
+        }
     return value
+
+
+def read_servers(home: Path) -> dict[str, dict]:
+    """Read all entries, including disabled ones, without resolving any secrets."""
+    try:
+        data = json.loads((home / "mcp.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        raise McpError("cannot read mcp.json; check permissions and JSON") from None
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise McpError("mcp.json must contain a mcpServers object")
+    return {name: cfg if isinstance(cfg, dict) else {} for name, cfg in servers.items()}
+
+
+def enabled(server: dict) -> bool:
+    return server.get("enabled", True) is True and server.get("disabled", False) is False
+
+
+def effective_config(raw: dict) -> dict:
+    """Resolve and validate an entry without connecting or starting a process."""
+    if transport(raw) == "http":
+        server = _HttpConfig()
+        for key, value in raw.items():
+            secrets = server.sensitive_values if key in {"url", "headers", "oauth"} else None
+            server[key] = _expand_env(value, strict=True, secrets=secrets)
+    else:
+        server = _expand_env(raw, strict=False)
+    validate_config(server)
+    return server
+
+
+def stdio_executable(server: dict) -> str | None:
+    """Look up the configured executable without starting the stdio server."""
+    path = os.environ.get("PATH", os.defpath)
+    # Windows environment names are case-insensitive, including configured overrides.
+    for key, value in server.get("env", {}).items():
+        if (key.upper() if os.name == "nt" else key) == "PATH":
+            path = str(value)
+    return _find_stdio_executable(server["command"], server.get("cwd"), path)
+
+
+def _find_stdio_executable(command: str, cwd: str | None, path: str) -> str | None:
+    if cwd or not path:
+        directory = Path(cwd or ".").absolute()
+        if cwd and not directory.is_dir():
+            return None
+        if os.path.dirname(command):
+            command = str(directory / command)
+        path = os.pathsep.join(str(directory / entry) for entry in path.split(os.pathsep))
+    executable = shutil.which(command, path=path)
+    if executable is None or os.path.isabs(executable):
+        return executable
+    return str(Path(executable).absolute())
 
 
 def load_config(home: Optional[Path]) -> Dict[str, Any]:
@@ -86,22 +161,19 @@ def load_config(home: Optional[Path]) -> Dict[str, Any]:
     """
     if home is None:
         return {}
-    path = Path(home) / "mcp.json"
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        _logger.warning("mcp.json 解析失败，已忽略: %s", exc)
+        servers = read_servers(Path(home))
+    except McpError as exc:
+        _logger.warning("%s", exc)
         return {}
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
-    if not isinstance(servers, dict):
-        return {}
-    return {
-        name: _expand_env(cfg)
-        for name, cfg in servers.items()
-        if isinstance(cfg, dict) and cfg.get("enabled", True) is not False
-    }
+    result = {}
+    for name, cfg in servers.items():
+        if enabled(cfg):
+            try:
+                result[name] = effective_config(cfg)
+            except McpError as exc:
+                _logger.warning("MCP server %s: %s", sanitize_tool_name(name), exc)
+    return result
 
 
 class _LineReader:
@@ -166,7 +238,59 @@ def sanitize_tool_name(raw: str) -> str:
     return (cleaned or "tool")[:_MAX_TOOL_NAME]
 
 
-class StdioMcpClient:
+class McpClient(ABC):
+    """Serialize requests per server, including pages of a single tool listing."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+
+    @abstractmethod
+    def start(self) -> None:
+        """Initialize a session."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release the session."""
+
+    @abstractmethod
+    def _request(self, method: str, params: dict) -> dict:
+        """Return the JSON-RPC result for the matching request."""
+
+    def list_tools(self) -> list[dict]:
+        with self._lock:
+            tools = []
+            params = {}
+            seen = set()
+            for _ in range(100):
+                response = self._request("tools/list", params)
+                page = response.get("tools")
+                if not isinstance(page, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                    or not item["name"].strip() for item in page
+                ):
+                    raise McpError("invalid MCP tools/list result")
+                tools.extend(page)
+                cursor = response.get("nextCursor")
+                if cursor is None or cursor == "":
+                    return tools
+                if not isinstance(cursor, str) or cursor in seen:
+                    raise McpError("invalid MCP tools/list cursor")
+                seen.add(cursor)
+                params = {"cursor": cursor}
+            raise McpError("too many MCP tools/list pages")
+
+    def call_tool(self, name: str, arguments: dict) -> str:
+        try:
+            with self._lock:
+                response = self._request("tools/call", {"name": name, "arguments": arguments})
+                return _render_content(response)
+        except McpError as exc:
+            return f"Error: {exc}"
+        except Exception:
+            return "Error: MCP 调用失败"
+
+
+class StdioMcpClient(McpClient):
     """最小的同步 MCP stdio 客户端.
 
     只覆盖 ``initialize`` / ``tools/list`` / ``tools/call`` 三个方法，
@@ -182,11 +306,21 @@ class StdioMcpClient:
         timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
         """记录启动参数（不启动进程）."""
+        super().__init__()
         self.command = command
         self.args = list(args or [])
-        self.env = dict(os.environ)
-        self.env.update({str(k): str(v) for k, v in (env or {}).items()})
-        self.cwd = cwd
+        # MCP subprocesses opt in to credentials individually through server.env.
+        inherit = (
+            "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "PATH",
+            "SHELL", "TERM", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR",
+            "APPDATA", "LOCALAPPDATA", "USERPROFILE", "COMSPEC", "PATHEXT",
+        )
+        self.env = {key: os.environ[key] for key in inherit if key in os.environ}
+        self.env.update({
+            str(k).upper() if os.name == "nt" else str(k): str(v)
+            for k, v in (env or {}).items()
+        })
+        self.cwd = cwd or None
         self.timeout = timeout
         self._proc: Optional[subprocess.Popen[str]] = None
         self._reader: Optional[_LineReader] = None
@@ -200,9 +334,14 @@ class StdioMcpClient:
         Raises:
             RuntimeError: 进程启动或握手失败.
         """
+        executable = _find_stdio_executable(
+            self.command, self.cwd, self.env.get("PATH", os.defpath),
+        )
+        if executable is None:
+            raise McpError("MCP executable not found; check command, cwd and PATH")
         try:
             self._proc = subprocess.Popen(
-                [self.command, *self.args],
+                [executable, *self.args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -211,8 +350,8 @@ class StdioMcpClient:
                 text=True,
                 bufsize=1,
             )
-        except OSError as exc:
-            raise RuntimeError(f"MCP 进程启动失败: {exc}") from exc
+        except OSError:
+            raise McpError("MCP process failed to start; check command and cwd") from None
         _live_clients.append(self)
         self._reader = _LineReader(self._proc.stdout)
 
@@ -253,35 +392,6 @@ class StdioMcpClient:
         self._reader = None
         if self in _live_clients:
             _live_clients.remove(self)
-
-    def list_tools(self) -> List[Dict[str, Any]]:
-        """列出远端工具.
-
-        Returns:
-            工具定义列表（含 name / description / inputSchema）.
-        """
-        response = self._request("tools/list", {})
-        tools = response.get("tools")
-        return tools if isinstance(tools, list) else []
-
-    def call_tool(self, name: str, arguments: Dict[str, Any]) -> str:
-        """调用远端工具并返回文本结果.
-
-        Args:
-            name: 远端工具名.
-            arguments: 参数字典.
-
-        Returns:
-            拼接后的文本内容；失败时返回带 ``Error:`` 前缀的说明.
-        """
-        try:
-            response = self._request(
-                "tools/call",
-                {"name": name, "arguments": arguments},
-            )
-        except Exception as exc:  # noqa: BLE001 - 工具失败转成可读错误
-            return f"Error: MCP 调用失败: {exc}"
-        return _render_content(response)
 
     # ---- 内部 -----------------------------------------------------------
 
@@ -335,7 +445,7 @@ class StdioMcpClient:
                 # 通知或其他请求的响应，忽略
                 continue
             if "error" in message:
-                raise RuntimeError(f"MCP {method} 返回错误: {message['error']}")
+                raise McpError("MCP request failed")
             result = message.get("result")
             return result if isinstance(result, dict) else {}
 
@@ -358,9 +468,18 @@ class StdioMcpClient:
         line = reader.read_line(timeout)
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"MCP 返回了非法 JSON: {line[:200]!r}") from exc
+        except json.JSONDecodeError:
+            raise McpError("MCP 返回了非法 JSON") from None
         return message if isinstance(message, dict) else {}
+
+
+def _content_items(response: dict) -> Iterator[tuple[bool, Any]]:
+    content = response.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                text = item.get("type") == "text"
+                yield text, item.get("text", "") if text else item.get("type")
 
 
 def _render_content(response: Dict[str, Any]) -> str:
@@ -376,16 +495,7 @@ def _render_content(response: Dict[str, Any]) -> str:
         prefix = "Error: "
     else:
         prefix = ""
-    parts: List[str] = []
-    content = response.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "text":
-                parts.append(str(item.get("text", "")))
-            else:
-                parts.append(f"[{item.get('type')}]")
+    parts = [str(value) if text else f"[{value}]" for text, value in _content_items(response)]
     if not parts:
         return prefix + json.dumps(response, ensure_ascii=False)
     return prefix + "\n".join(parts)
@@ -406,12 +516,119 @@ def _fit_exposed_name(base: str, suffix: int) -> str:
     return base[:limit] + tag
 
 
+def transport(server: dict) -> str:
+    if ("url" in server) == ("command" in server):
+        return "invalid"
+    return "http" if "url" in server else "stdio"
+
+
+_EFFECTS = {"read", "write", "execute", "network", "memory", "user", "control", "unknown"}
+_POLICY_FIELDS = ("effects", "write_path_keys", "execute_code_keys")
+
+
+def _validate_policy(policy: dict) -> None:
+    for key in _POLICY_FIELDS:
+        value = policy.get(key, ())
+        values = (value,) if isinstance(value, str) else value
+        if not isinstance(values, (list, tuple)) or not all(
+            isinstance(value, str) and value.strip() for value in values
+        ):
+            raise McpError(f"{key} must contain non-empty strings")
+        if key == "execute_code_keys" and any(
+            value != value.strip() or not value.isprintable() for value in values
+        ):
+            raise McpError("execute_code_keys must contain exact, printable argument names")
+        if key == "effects" and not _EFFECTS.issuperset(values):
+            raise McpError("invalid MCP tool effect")
+    if "optional_write_paths" in policy and type(policy["optional_write_paths"]) is not bool:
+        raise McpError("optional_write_paths must be a boolean")
+
+
+def validate_config(server: dict) -> float:
+    """Fail closed on ambiguous transports and malformed allowlists."""
+    mode = transport(server)
+    if mode == "invalid":
+        raise McpError("configure exactly one of command or url")
+    if mode == "http":
+        from .mcp_http import validate_server
+
+        try:
+            validate_server(server)
+        except ValueError:
+            raise McpError("invalid MCP endpoint; use HTTPS") from None
+    elif (not isinstance(server["command"], str) or not server["command"].strip()
+          or not isinstance(server.get("args", []), list)
+          or not isinstance(server.get("env", {}), dict)
+          or (server.get("cwd") is not None and not isinstance(server["cwd"], str))
+          or "oauth" in server or "headers" in server):
+        raise McpError("invalid stdio MCP configuration")
+    try:
+        timeout = float(server.get("timeout", _DEFAULT_TIMEOUT))
+    except (TypeError, ValueError, OverflowError):
+        raise McpError("invalid MCP timeout") from None
+    if not 0 < timeout <= 120:
+        raise McpError("MCP timeout must be positive and at most 120 seconds")
+    allowed = server.get("enabledTools", [])
+    if not isinstance(allowed, list) or not all(isinstance(t, str) and t for t in allowed):
+        raise McpError("enabledTools must be a list of tool names")
+    policies = server.get("toolPolicies", {})
+    if not isinstance(policies, dict) or not all(isinstance(p, dict) for p in policies.values()):
+        raise McpError("toolPolicies must map tool names to objects")
+    _validate_policy(server)
+    for policy in policies.values():
+        _validate_policy(policy)
+    candidates = allowed if "enabledTools" in server else (None, *policies)
+    for name in candidates:
+        if name is not None and not enabled(policies.get(name, {})):
+            continue
+        policy = _policy(server, name)
+        if "execute" in policy["effects"] and not policy["execute_code_keys"]:
+            raise McpError("execute requires execute_code_keys")
+    return timeout
+
+
+def selected_tools(tools: list[dict], server: dict) -> list[dict]:
+    """Match only exact, original names, never aliases or sanitized strings."""
+    allowed = set(server["enabledTools"]) if "enabledTools" in server else None
+    policies = server.get("toolPolicies", {})
+    return [
+        tool for tool in tools
+        if (allowed is None or tool["name"] in allowed)
+        and enabled(policies.get(tool["name"], {}))
+    ]
+
+
+def _policy(server: dict, name: str | None) -> dict:
+    override = server.get("toolPolicies", {}).get(name, {})
+
+    def strings(key: str) -> tuple[str, ...]:
+        value = override.get(key, server.get(key, ()))
+        if isinstance(value, str):
+            return (value,)
+        return tuple(value)
+
+    return {
+        "effects": strings("effects") or ("unknown",),
+        "write_path_keys": strings("write_path_keys"),
+        "execute_code_keys": strings("execute_code_keys"),
+        "optional_write_paths": override.get("optional_write_paths", server.get("optional_write_paths")) is True,
+    }
+
+
+def _has_execute_arguments(args: dict, keys: tuple[str, ...]) -> bool:
+    for key in keys:
+        value = args.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False
+    return bool(keys)
+
+
 def _register_server(
     ctx: Any,
     server_name: str,
     config: Dict[str, Any],
     used_names: Optional[set[str]] = None,
-) -> Tuple[int, Optional[StdioMcpClient]]:
+) -> Tuple[int, Optional[McpClient]]:
     """连接一个 MCP server 并注册其工具.
 
     Args:
@@ -423,71 +640,44 @@ def _register_server(
     Returns:
         ``(成功注册的工具数量, 客户端实例)``；跳过时客户端为 None.
     """
-    command = config.get("command")
-    if not command:
-        _logger.warning(
-            "MCP server %s 未提供 command（HTTP 传输暂未实现），已跳过",
-            server_name,
-        )
+    timeout = validate_config(config)
+    if not enabled(config) or config.get("enabledTools") == []:
         return 0, None
+    client: McpClient
+    if transport(config) == "http":
+        from .mcp_http import HttpMcpClient
 
-    client = StdioMcpClient(
-        command=str(command),
-        args=[str(item) for item in (config.get("args") or [])],
-        env=config.get("env") if isinstance(config.get("env"), dict) else None,
-        cwd=config.get("cwd"),
-        timeout=float(config.get("timeout", _DEFAULT_TIMEOUT)),
-    )
+        client = HttpMcpClient(ctx.runtime.home, server_name, config, timeout)
+    else:
+        client = StdioMcpClient(
+            command=config["command"],
+            args=[str(item) for item in config.get("args", [])],
+            env=config.get("env"),
+            cwd=config.get("cwd"),
+            timeout=timeout,
+        )
     try:
         client.start()
-        tools = client.list_tools()
-    except Exception:
-        # 启动或列工具失败时回收进程
-        client.close()
-        raise
-
-    # 副作用声明来自 server 配置，对所有工具共用
-    effects = config.get("effects")
-    if isinstance(effects, str):
-        effects = (effects,)
-    elif not isinstance(effects, (list, tuple)) or not effects:
-        effects = ("unknown",)
-    write_path_keys = config.get("write_path_keys")
-    if not isinstance(write_path_keys, (list, tuple)):
-        write_path_keys = ()
-    execute_code_keys = config.get("execute_code_keys")
-    if not isinstance(execute_code_keys, (list, tuple)):
-        execute_code_keys = ()
-    optional_write_paths = config.get("optional_write_paths") is True
-
-    if used_names is None:
-        used_names = set()
-    try:
+        tools = selected_tools(client.list_tools(), config)
+        if not tools:
+            client.close()
+            return 0, None
         return _register_tools(
-            ctx, client, server_name, tools, used_names,
-            effects=effects,
-            write_path_keys=write_path_keys,
-            execute_code_keys=execute_code_keys,
-            optional_write_paths=optional_write_paths,
+            ctx, client, server_name, tools, used_names if used_names is not None else set(), config,
         )
     except Exception:
-        # 注册到一半失败：必须回收子进程，否则它会活到进程退出
         client.close()
         raise
 
 
 def _register_tools(
     ctx: Any,
-    client: StdioMcpClient,
+    client: McpClient,
     server_name: str,
     tools: List[Dict[str, Any]],
     used_names: set[str],
-    *,
-    effects: Any,
-    write_path_keys: Any,
-    execute_code_keys: Any,
-    optional_write_paths: bool,
-) -> Tuple[int, Optional[StdioMcpClient]]:
+    config: dict,
+) -> Tuple[int, McpClient]:
     """把远端工具逐个注册进 registry.
 
     Args:
@@ -496,19 +686,14 @@ def _register_tools(
         server_name: server 名.
         tools: ``tools/list`` 返回的工具列表.
         used_names: 跨 server 共享的已用名字集合.
-        effects: 该 server 声明的副作用.
-        write_path_keys: 声明的写入目标键.
-        execute_code_keys: 声明的执行代码键.
-        optional_write_paths: 写入目标是否可缺省.
+        config: 本地副作用和逐工具策略.
 
     Returns:
         ``(成功注册的工具数量, 客户端实例)``.
     """
     registered = 0
     for tool in tools:
-        remote_name = str(tool.get("name") or "").strip()
-        if not remote_name:
-            continue
+        remote_name = tool["name"]
         safe_server = sanitize_tool_name(server_name)
         safe_tool = sanitize_tool_name(remote_name)
         base = f"mcp__{safe_server}__{safe_tool}"
@@ -518,19 +703,19 @@ def _register_tools(
             suffix += 1
             exposed = _fit_exposed_name(base, suffix)
         if suffix > 1:
-            _logger.warning(
-                "MCP 工具名冲突，%s 的 %s 暴露为 %s",
-                server_name,
-                remote_name,
-                exposed,
-            )
+            _logger.warning("MCP 工具名冲突，已追加后缀")
         used_names.add(exposed)
         schema = tool.get("inputSchema")
         if not isinstance(schema, dict):
             schema = {"type": "object", "properties": {}}
 
-        def make_handler(name: str):
+        policy = _policy(config, remote_name)
+        execution_keys = policy["execute_code_keys"] if "execute" in policy["effects"] else None
+
+        def make_handler(name: str, keys: tuple[str, ...] | None):
             def call(arguments: Dict[str, Any]) -> str:
+                if keys is not None and not _has_execute_arguments(arguments, keys):
+                    return "Error: MCP execution requires all configured code arguments"
                 return client.call_tool(name, arguments)
 
             return call
@@ -541,11 +726,8 @@ def _register_tools(
             parameters=schema,
             evidence_kind=None,
             category="mcp",
-            effects=tuple(effects),
-            write_path_keys=tuple(write_path_keys),
-            execute_code_keys=tuple(execute_code_keys),
-            optional_write_paths=optional_write_paths,
-        )(make_handler(remote_name))
+            **policy,
+        )(make_handler(remote_name, execution_keys))
         registered += 1
     return registered, client
 
@@ -557,13 +739,13 @@ def setup(ctx: Any) -> Any:
         ctx: 插件上下文（ExtensionContext）.
 
     Returns:
-        卸载回调（关闭所有子进程）；没有可用 server 时返回 None.
+        卸载回调（关闭所有连接）；没有可用 server 时返回 None.
     """
     servers = load_config(getattr(ctx.runtime, "home", None))
     if not servers:
         return None
 
-    clients: List[StdioMcpClient] = []
+    clients: List[McpClient] = []
     used_names: set[str] = set()
     for server_name, config in servers.items():
         try:
@@ -573,15 +755,16 @@ def setup(ctx: Any) -> Any:
             if client is not None:
                 clients.append(client)
             if count:
-                _logger.info("MCP server %s 注册了 %d 个工具", server_name, count)
-        except Exception as exc:  # noqa: BLE001 - 单个 server 失败不影响其他
-            _logger.warning("MCP server %s 连接失败，已跳过: %s", server_name, exc)
+                _logger.info("MCP server %s 注册了 %d 个工具", sanitize_tool_name(server_name), count)
+        except Exception as exc:  # 单个 server 失败不影响其他；不记录命令、URL 或响应
+            reason = str(exc) if isinstance(exc, McpError) else "check mcp.json and server availability"
+            _logger.warning("MCP server %s 连接失败，已跳过: %s", sanitize_tool_name(server_name), reason)
 
     if not clients:
         return None
 
     def teardown() -> None:
-        """关闭本运行时创建的全部 MCP 子进程."""
+        """关闭本运行时创建的全部 MCP 连接."""
         for client in list(clients):
             try:
                 client.close()

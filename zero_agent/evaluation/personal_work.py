@@ -53,7 +53,6 @@ from zero_agent.core.config import AgentConfig, PROJECT_ROOT, load_default_confi
 from zero_agent.core.types import TerminalEvent
 from zero_agent.evaluation.evidence import trace_context
 from zero_agent.extensions.context import ExtensionContext
-from zero_agent.llm.sessions import LiteLLMSession
 from zero_agent.memory.manager import MemoryManager
 from zero_agent.memory.preferences import PreferenceConflict
 
@@ -803,6 +802,8 @@ def _run_rubric_judge(
     backend_name: str,
     backend_config: Any,
 ) -> dict[str, Any]:
+    from zero_agent.llm.sessions import LiteLLMSession
+
     session = LiteLLMSession(
         copy.deepcopy(backend_config),
         log_dir=None,

@@ -11,6 +11,7 @@ from typing import Any, Dict, Generator
 
 from zero_agent.core.config import AgentConfig
 from zero_agent.core.types import StepAction, StepOutcome
+from zero_agent.memory.journal import sensitive, sensitive_field
 from zero_agent.memory.manager import MemoryManager
 from zero_agent.tools.registry import ToolRegistry
 from zero_agent.tools.builtin.file import file_read
@@ -109,17 +110,17 @@ def register_memory_tools(registry: ToolRegistry, config: AgentConfig) -> None:
     registry.register(ToolDefinition(
         name="memory_profile",
         description=_t(
-            "管理用户画像与作用域偏好。用户明确纠正一条长期规则时，用 action=set 按 "
-            "key 替换旧值；撤回单条规则用 withdraw + key。用户撤回某项目的整个例外时，"
-            "用 withdraw 并省略 key（可传 keep 保留仍需生效的规则），不要只删记得住的一条。"
+            "管理用户画像与作用域偏好。用户明确纠正一条长期规则时，先 list，"
+            "再用 set + expected_revision 按 key 替换旧值；撤回单条规则用 withdraw + key。"
+            "用户撤回整个项目例外时用 withdraw 并省略 key（可传 keep 保留仍需生效的规则）。"
             "scope=project_task "
             "表示“仅该项目+该任务类型”（例如 A 项目周报），优先级 project_task > "
             "project > task > global，注入时只保留同一 key 最具体的一条。"
             "add/remove 仅用于维护画像中的自由文本（section 分段）；作用域不明的"
             "旧条目不要猜测成项目规则。不要写入一次性状态、猜测或密钥。",
             "Manage the user profile and scoped preferences. When the user "
-            "explicitly corrects a durable rule, use action=set with a stable "
-            "key to replace the old value; withdraw by key without recalling "
+            "explicitly corrects a durable rule, list first, then set with the "
+            "current expected_revision; withdraw by key without recalling "
             "the exact wording. scope=project_task means that project AND task "
             "kind only (e.g. project A weekly reports); precedence is "
             "project_task > project > task > global, and only the most specific "
@@ -182,9 +183,9 @@ def register_memory_tools(registry: ToolRegistry, config: AgentConfig) -> None:
                 "expected_revision": {
                     "type": "integer",
                     "description": _t(
-                        "可选。0=仅新建；正整数=必须匹配当前修订；省略=覆盖当前值。",
-                        "Optional. 0=create only; positive=must match current "
-                        "revision; omitted=replace current value.",
+                        "set 更新须提供当前修订（先 list 获取）；0 或省略=仅新建。",
+                        "To update, pass the current revision from list. "
+                        "For set, 0 or omitted means create only.",
                         lang,
                     ),
                 },
@@ -396,6 +397,9 @@ def _make_memory_profile_handler(config: AgentConfig):
         try:
             manager = _profile_manager(config, handler)
             project_id, task_kind = _resolve_scope_ids(args, handler)
+            contract = getattr(handler, "task_contract", None)
+            task_id = str(getattr(contract, "task_id", "") or "")
+            source = f"agent:{task_id}" if task_id else "agent"
             if action == "list":
                 yield "[Info] Read user profile and scoped preferences.\n"
                 return {
@@ -410,9 +414,6 @@ def _make_memory_profile_handler(config: AgentConfig):
             if action in {"set", "withdraw"}:
                 scope = str(args.get("scope") or "global").strip()
                 key = str(args.get("key") or "").strip()
-                contract = getattr(handler, "task_contract", None)
-                task_id = str(getattr(contract, "task_id", "") or "")
-                source = f"agent:{task_id}" if task_id else "agent"
                 if action == "withdraw" and not key:
                     if scope == "global":
                         return {"status": "error", "msg": "global scope requires an explicit key"}
@@ -421,6 +422,7 @@ def _make_memory_profile_handler(config: AgentConfig):
                         return {"status": "error", "msg": "keep must be an array of keys"}
                     removed = manager.withdraw_scope_preferences(
                         scope=scope, project_id=project_id, task_kind=task_kind, keep=keep,
+                        source=source,
                     )
                     yield f"[Info] Withdrew {len(removed)} scoped preferences.\n"
                     return {"status": "success", "removed": [p.to_dict() for p in removed]}
@@ -433,17 +435,21 @@ def _make_memory_profile_handler(config: AgentConfig):
                     value = args.get("value")
                     if value is None or not str(value).strip():
                         return {"status": "error", "msg": "value is required"}
+                    if sensitive_field(key) or any(
+                        sensitive(item) for item in (str(value), project_id, task_kind)
+                    ):
+                        return {"status": "error", "msg": "do not store credentials in preferences"}
                     pref = manager.set_preference(
                         scope=scope, key=key, value=str(value),
                         project_id=project_id, task_kind=task_kind,
-                        expected_revision=expected_revision, source=source,
+                        expected_revision=expected_revision or 0, source=source,
                     )
                     yield f"[Info] Set preference {pref.scope_token}/{pref.key}.\n"
                     return {"status": "success", "preference": pref.to_dict()}
                 removed = manager.withdraw_preference(
                     scope=scope, key=key,
                     project_id=project_id, task_kind=task_kind,
-                    expected_revision=expected_revision,
+                    expected_revision=expected_revision, source=source,
                 )
                 yield f"[Info] Withdrew preference {removed.scope_token}/{removed.key}.\n"
                 return {"status": "success", "removed": removed.to_dict()}
@@ -454,8 +460,11 @@ def _make_memory_profile_handler(config: AgentConfig):
             if not text:
                 return {"status": "error", "msg": "text is required"}
             if action == "add":
+                if sensitive(text):
+                    return {"status": "error", "msg": "do not store credentials in the profile"}
                 manager.mutate_user_profile(
-                    lambda profile: _insert_profile_line(profile, section, text)
+                    lambda profile: _insert_profile_line(profile, section, text),
+                    source="agent:memory_profile", task_id=task_id,
                 )
                 yield f"[Info] Added to {section}.\n"
                 return {"status": "success", "added": True}
@@ -469,7 +478,7 @@ def _make_memory_profile_handler(config: AgentConfig):
                     return profile
                 return updated
 
-            manager.mutate_user_profile(remove_line)
+            manager.mutate_user_profile(remove_line, source="agent:memory_profile", task_id=task_id)
             if missing:
                 return {"status": "error", "msg": "line not found"}
             yield "[Info] Removed from user profile.\n"

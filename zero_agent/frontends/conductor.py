@@ -367,6 +367,11 @@ async def websocket(ws: WebSocket):
     await ws.accept()
     ws_clients.add(ws)
     try:
+        await ws.send_json({
+            "type": "hello",
+            "subagents": pool.snapshot(),
+            "chat": chat_messages[-20:],
+        })
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

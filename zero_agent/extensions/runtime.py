@@ -6,7 +6,7 @@
 
 设计要点（见 ``docs/extension-design.md`` 第六节）:
 
-- 目录即插件，没有清单文件；只扫描一层。
+- 目录即插件，可选 JSON 兼容性声明；只扫描一层。
 - 三类扩展点语义：通知、变换、门控。门控 fail-closed。
 - 注册有归属，可整体撤销；registry 重建后能重放。
 """
@@ -332,6 +332,18 @@ class ExtensionRuntime:
                     "重载" if loaded else "加载", name, guard_error,
                 )
                 continue
+            # Check even when the Python signature is unchanged: a manifest
+            # edit can both revoke compatibility and restore it without force.
+            from zero_agent.extensions.skill_manager import plugin_compatibility_error
+
+            error = plugin_compatibility_error(path, is_package)
+            if error:
+                if loaded:
+                    self.unload_owner(name)
+                self._signatures.pop(name, None)
+                report["failed"][name] = error
+                _logger.warning("插件 %s 不兼容，已跳过: %s", name, error)
+                continue
             if not force and self._signatures.get(name) == signature:
                 continue
             if loaded and not self.unload_owner(name):
@@ -469,10 +481,11 @@ class ExtensionRuntime:
         Raises:
             ImportError: 模块无法导入或 ``reload`` 执行失败.
         """
-        module = sys.modules.get(module_path)
-        if module is None:
-            return importlib.import_module(module_path)
-        if not reexecute:
+        # Another channel thread can see a module in sys.modules before its
+        # body has finished. Join Python's import lock even on a cache hit.
+        reload_existing = reexecute and module_path in sys.modules
+        module = importlib.import_module(module_path)
+        if not reload_existing:
             return module
         filename = getattr(module, "__file__", None)
         if filename:

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Generator
@@ -14,6 +17,41 @@ from zero_agent.extensions.context import ExtensionContext
 from zero_agent.extensions.events import ExtensionVeto, LlmRequest
 from zero_agent.extensions.runtime import ExtensionRuntime, discover
 from zero_agent.tools.registry import ToolDefinition, ToolRegistry
+
+
+def test_concurrent_first_install_never_exposes_partial_builtin(tmp_path, monkeypatch):
+    """Two cold channel sessions must both receive a callable setup."""
+    name = "za_slow_builtin"
+    started, release, second = threading.Event(), threading.Event(), threading.Event()
+    sync = SimpleNamespace(started=started, release=release)
+    monkeypatch.setitem(sys.modules, "za_import_sync", sync)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / f"{name}.py").write_text(
+        "from za_import_sync import started, release\n"
+        "started.set()\n"
+        "assert release.wait(5)\n"
+        "def setup(): return 'ready'\n"
+    )
+
+    def install():
+        second.set()
+        return ExtensionRuntime.load_builtin_module(name, reexecute=False).setup()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(importlib.import_module, name)
+            try:
+                assert started.wait(5)
+                other = pool.submit(install)
+                assert second.wait(5)
+                other_done = threading.Event()
+                other.add_done_callback(lambda _: other_done.set())
+                assert not other_done.wait(0.1)
+            finally:
+                release.set()
+            assert first.result().setup() == other.result() == "ready"
+    finally:
+        sys.modules.pop(name, None)
 
 
 def _gate_reason(runtime, tool_name: str, args: dict):

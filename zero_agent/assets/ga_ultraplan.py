@@ -1,8 +1,13 @@
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
-from time import time, sleep
+from time import monotonic, sleep, time
 import html, io, json, os, re, subprocess, sys, tempfile, threading, traceback, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from zero_agent.utils.subagent_registry import (
+    DEADLINE_ENV, MANAGED_GROUP_ENV, MANAGED_TASK_EXITS, STRICT_FUNC_ENV, WorkerLifetime,
+)
+from zero_agent.utils.upgrade import pinned_module_argv
 
 __all__ = ["plan", "phase", "parallel", "mapchain"]
 
@@ -20,20 +25,20 @@ def _env(name, default=None):
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _PORT = int(_env("ULTRAPLAN_PORT", "47831"))
 _T0 = time(); _phases = []; _phase_stack = []; _tasks = []; _current = "idle"; _events = []; _srv = None; _last = time(); _lock = threading.Lock(); _exec_lock = threading.Lock()
-_TASK_SLUG = "task"; _FUNC_SEQ = 0; _PLANNED = False; _SESSION = None; _sessions = {}
+_TASK_SLUG = "task"; _PLANNED = False; _SESSION = None; _sessions = {}
 _RUN_DIR = os.path.abspath(_env("ULTRAPLAN_RUNDIR", os.path.join(_ROOT, "temp", "ultraplan_default")))
 os.makedirs(_RUN_DIR, exist_ok=True)
 
 def _bind(rundir):
-    global _SESSION, _RUN_DIR, _phases, _phase_stack, _tasks, _current, _events, _FUNC_SEQ, _TASK_SLUG
+    global _SESSION, _RUN_DIR, _phases, _phase_stack, _tasks, _current, _events, _TASK_SLUG
     key = os.path.abspath(rundir); os.makedirs(key, exist_ok=True)
-    s = _sessions.setdefault(key, {"rundir": key, "phases": [], "phase_stack": [], "tasks": [], "current": "idle", "events": [], "func_seq": 0, "task_slug": "task"})
-    _SESSION = key; _RUN_DIR = key; _phases = s["phases"]; _phase_stack = s["phase_stack"]; _tasks = s["tasks"]; _current = s["current"]; _events = s["events"]; _FUNC_SEQ = s["func_seq"]; _TASK_SLUG = s["task_slug"]
+    s = _sessions.setdefault(key, {"rundir": key, "phases": [], "phase_stack": [], "tasks": [], "current": "idle", "events": [], "task_slug": "task"})
+    _SESSION = key; _RUN_DIR = key; _phases = s["phases"]; _phase_stack = s["phase_stack"]; _tasks = s["tasks"]; _current = s["current"]; _events = s["events"]; _TASK_SLUG = s["task_slug"]
     return s
 
 def _save_session():
     if _SESSION in _sessions:
-        _sessions[_SESSION].update(current=_current, func_seq=_FUNC_SEQ, task_slug=_TASK_SLUG)
+        _sessions[_SESSION].update(current=_current, task_slug=_TASK_SLUG)
 
 def _need_plan():
     if not _PLANNED: raise RuntimeError("call plan(rundir) as the first UltraPlan statement")
@@ -117,16 +122,29 @@ def _ping():
 def _show():
     if _env("ULTRAPLAN_DAEMON") == "1" or _env("ULTRAPLAN_HTML") == "0": return
     if not _ping():
-        subprocess.Popen([sys.executable, __file__, "--daemon"], cwd=_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "ZA_ULTRAPLAN_DAEMON":"1"})
+        subprocess.Popen(pinned_module_argv("zero_agent.assets.ga_ultraplan", "--daemon"), cwd=_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "ZA_ULTRAPLAN_DAEMON":"1"})
         for _ in range(20):
             if _ping(): break
             sleep(0.25)
 
 def plan(rundir):
-    global _PLANNED
+    global _PLANNED, _TASK_SLUG
     if _PLANNED: return
     _PLANNED = True; _bind(rundir); _save_session()
     if _env("ULTRAPLAN_DAEMON") == "1": return
+    if os.environ.get(MANAGED_GROUP_ENV):
+        # Keep execution and workers within the caller's lifetime. The
+        # persistent standalone daemon may belong to a different run.
+        _TASK_SLUG = _task_slug(sys.argv[0])
+        if _env("ULTRAPLAN_HTML") != "0":
+            class StatusHandler(_H):
+                def do_POST(self):
+                    self.send_error(405)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            print(f"[ultraplan] http://127.0.0.1:{server.server_port}/", flush=True)
+        return
     _show(); path = os.path.abspath(sys.argv[0]); code = open(path, encoding="utf-8").read()
     data = json.dumps({"path": path, "cwd": os.getcwd(), "rundir": _RUN_DIR, "task": _task_slug(path), "code": code}).encode("utf-8")
     r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{_PORT}/exec", data=data, headers={"Content-Type":"application/json"}), timeout=None)
@@ -176,41 +194,49 @@ def _fmt(x, data):
 
 def _subagent(desc, prompt=None, *, llm_no=0, timeout=3600):
     """使用选定配置运行一个隔离 worker，并保留有界证据。"""
-    global _FUNC_SEQ
-    _FUNC_SEQ += 1
-    path = os.path.join(_RUN_DIR, f"{_FUNC_SEQ:03d}_{_TASK_SLUG}_{_slug(desc)}.txt")
-    with open(path, "w", encoding="utf-8") as f:
+    env = os.environ.copy()
+    deadline = monotonic() + timeout
+    if inherited := env.get(DEADLINE_ENV):
+        deadline = min(deadline, float(inherited))
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"subagent deadline expired: {desc}")
+    env[DEADLINE_ENV] = str(deadline)
+    env[STRICT_FUNC_ENV] = "1"
+
+    fd, path = tempfile.mkstemp(prefix=f"{_TASK_SLUG}_{_slug(desc)}_", suffix=".txt", dir=_RUN_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(desc if prompt is None else prompt)
-    print(f"[subagent] {desc} -> {path}", flush=True); _note(f"agent: {desc}")
-    cmd = [sys.executable, "-m", "zero_agent.runners.cli"]
-    config_path = os.environ.get("ZA_CONFIG_PATH")
-    if config_path:
+    # Reserve both names; the worker never opens an older output for writing.
+    output = os.path.splitext(path)[0] + ".out.txt"
+    with open(output, "x", encoding="utf-8"):
+        pass
+    print(f"[subagent] {desc} -> {path}", flush=True)
+    _note(f"agent: {desc}")
+    cmd = pinned_module_argv("zero_agent.runners.cli")
+    if config_path := os.environ.get("ZA_CONFIG_PATH"):
         cmd += ["-c", config_path]
     cmd += ["--func", path, "--llm_no", str(llm_no), "--nobg", "--no-user-tools"]
-    proc = subprocess.Popen(
-        cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+
+    lifetime = WorkerLifetime()
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        lifetime.extend(env)
+        result = subprocess.run(
+            cmd, text=True, capture_output=True, env=env,
+            timeout=remaining + 2,  # Supervisor needs time to hard-stop and reap its group.
+        )
     except subprocess.TimeoutExpired as exc:
-        import signal
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            stdout, stderr = proc.communicate()
-        raise TimeoutError(f"subagent timed out after {timeout}s: {desc}") from exc
-    if proc.returncode:
-        raise RuntimeError(f"subagent failed: {desc}\n{stdout}\n{stderr}")
-    return os.path.splitext(path)[0] + ".out.txt"
+        raise TimeoutError(f"subagent cleanup timed out: {desc}") from exc
+    finally:
+        lifetime.close()
+
+    if result.returncode == MANAGED_TASK_EXITS["budget_exhausted"]:
+        scope = " (direct process only)" if os.name != "posix" else ""
+        raise TimeoutError(f"subagent timed out{scope}: {desc}")
+    if result.returncode:
+        status = next((state for state, code in MANAGED_TASK_EXITS.items() if code == result.returncode), "failed")
+        raise RuntimeError(f"subagent {status}: {desc}\n{result.stdout}\n{result.stderr}")
+    return output
 
 def _run(task, data):
     task = task() if callable(task) else task

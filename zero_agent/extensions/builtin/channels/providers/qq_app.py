@@ -1,6 +1,6 @@
 """QQ Bot 前端 for ZeroAgent.
 
-使用 qq-botpy (QQ 官方 Python SDK)。适配 ZeroAgent 的 AgentRunner 接口。
+使用 qq-botpy (QQ 官方 Python SDK)，按会话路由消息。
 支持 C2C 私聊和群聊 @ 消息, markdown 发送带回退到纯文本。
 
 Usage:
@@ -20,8 +20,6 @@ from pathlib import Path
 
 import requests
 
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
 from zero_agent.extensions.builtin.channels.common import (
     AgentBotMixin,
     channel_is_linked,
@@ -34,6 +32,7 @@ from zero_agent.extensions.builtin.channels.common import (
     split_text,
     IMAGE_EXTS,
 )
+from zero_agent.extensions.builtin.channels.shared.session_router import SessionRouter
 
 try:
     import botpy
@@ -45,16 +44,9 @@ except ImportError:
 
 _KEYS = load_keys()
 
-za = ZeroAgent()
-runner = AgentRunner(za)
-runner.verbose = False
-
 APP_ID = str(_KEYS.get("qq_app_id", "") or "").strip()
 APP_SECRET = str(_KEYS.get("qq_app_secret", "") or "").strip()
 ALLOWED = {str(x).strip() for x in _KEYS.get("qq_allowed_users", []) if str(x).strip()}
-# 消息去重队列, 防止同一条消息被多次处理
-PROCESSED_IDS = deque(maxlen=1000)
-USER_TASKS: dict = {}
 SEQ_LOCK = threading.Lock()
 MSG_SEQ = 1
 _QQ_MAX_FILE_SIZE = 200 * 1024 * 1024
@@ -159,7 +151,7 @@ def _make_bot_class(app):
 class QQApp(AgentBotMixin):
     """QQ Bot 前端.
 
-    通过 botpy WebSocket 接收消息, 转发给 ZeroAgent + AgentRunner 处理,
+    通过 botpy WebSocket 接收消息, 转发给对应会话处理,
     支持 markdown 格式回复, 发送失败时自动回退到纯文本.
 
     Attributes:
@@ -171,8 +163,8 @@ class QQApp(AgentBotMixin):
     split_limit = 1500
 
     def __init__(self):
-        """初始化 QQApp, 复用全局 runner 和 USER_TASKS."""
-        super().__init__(runner, USER_TASKS)
+        super().__init__(SessionRouter(self.source, APP_ID or None), {})
+        self._seen = deque(maxlen=1000)
         self.client = None
 
     async def send_text(self, chat_id, content, *, msg_id=None, is_group=False):
@@ -322,11 +314,6 @@ class QQApp(AgentBotMixin):
         if not channel_is_linked(self.source):
             return
         try:
-            # 消息去重
-            msg_id = getattr(data, "id", None)
-            if msg_id in PROCESSED_IDS:
-                return
-            PROCESSED_IDS.append(msg_id)
             content = (getattr(data, "content", "") or "").strip()
             if not content:
                 return
@@ -335,9 +322,11 @@ class QQApp(AgentBotMixin):
             user_id = str(
                 getattr(author, "member_openid" if is_group else "user_openid", "")
                 or getattr(author, "id", "")
-                or "unknown"
-            )
-            chat_id = str(getattr(data, "group_openid", "") or user_id) if is_group else user_id
+                or ""
+            ).strip()
+            chat_id = str(getattr(data, "group_openid", "") or "").strip() if is_group else user_id
+            if not user_id or not chat_id:
+                return
             # 访问控制
             if not public_access(ALLOWED) and user_id not in ALLOWED:
                 print(f"[QQ] unauthorized user: {user_id}")
@@ -345,10 +334,21 @@ class QQApp(AgentBotMixin):
             if is_group and not group_chats_allowed():
                 print(f"[QQ] group chat disabled: {chat_id}")
                 return
+            msg_id = getattr(data, "id", None)
+            key = (is_group, chat_id, user_id, msg_id)
+            if msg_id and key in self._seen:
+                return
+            session = self.router.bind(chat_id, user_id, group=is_group, message_id=str(msg_id or ""))
+            if msg_id:
+                self._seen.append(key)
             print(f"[QQ] message from {user_id} ({'group' if is_group else 'c2c'}): {content}")
             if content.startswith("/"):
-                return await self.handle_command(chat_id, content, msg_id=msg_id, is_group=is_group)
-            asyncio.create_task(self.run_agent(chat_id, content, msg_id=msg_id, is_group=is_group))
+                return await self.handle_command(
+                    chat_id, content, session=session, msg_id=msg_id, is_group=is_group,
+                )
+            asyncio.create_task(self.run_agent(
+                chat_id, content, session=session, msg_id=msg_id, is_group=is_group,
+            ))
         except Exception:
             import traceback
             print("[QQ] handle_message error")
@@ -379,12 +379,13 @@ class QQApp(AgentBotMixin):
 
 if __name__ == "__main__":
     _LOCK_SOCK = ensure_single_instance(19528, "QQ")
+    app = QQApp()
     require_runtime(
-        runner,
+        app.router,
         "QQ",
         qq_app_id=APP_ID,
         qq_app_secret=APP_SECRET,
         qq_allowed_users=ALLOWED,
     )
     redirect_log("qqapp.log", "QQ", ALLOWED)
-    asyncio.run(QQApp().start())
+    asyncio.run(app.start())

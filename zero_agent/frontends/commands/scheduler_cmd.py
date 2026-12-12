@@ -1,6 +1,8 @@
 """Scheduler slash command — reflect task & service management.
 
 /scheduler               → list reflect tasks, scheduled runs, waiting replies
+/scheduler runs [task]   → recent run outcomes and delivery attempts
+/scheduler resolve <attempt> <run_id> sent|unsent → reconcile an unknown delivery
 /scheduler waiting       → list blocked runs and their questions
 /scheduler reply <run-id-or-wait-id> <answer> → resume only that run/question
 /scheduler start <name>  → start a reflect task as a detached process
@@ -10,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -313,6 +316,82 @@ def stop_service(name: str) -> tuple[bool, str]:
 # Slash command handler
 # ---------------------------------------------------------------------------
 
+_RESOLVE_USAGE = "/scheduler resolve <attempt> <run_id> sent|unsent"
+
+
+def _utc(timestamp: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
+
+
+def _run_details(run: dict[str, Any]) -> str:
+    fields = []
+    if run.get("run_id"):
+        fields.append(f"run={run['run_id']}")
+    if run.get("status"):
+        fields.append(f"execution={run['status']}")
+    if run.get("verification"):
+        fields.append(f"verification={run['verification']}")
+    if run.get("children"):
+        counts = ", ".join(f"{status}:{count}" for status, count in sorted(run["children"].items()))
+        fields.append(f"children=[{counts}]")
+    delivery = run.get("delivery_status")
+    if delivery:
+        fields.extend((f"delivery={delivery}", f"attempts={run.get('delivery_attempts', 0)}"))
+        if run.get("target"):
+            fields.append(f"target={run['target']}")
+        if run.get("receipt_id"):
+            fields.append(f"receipt={run['receipt_id']}")
+        if delivery == "retry" and run.get("next_delivery_at"):
+            fields.append(f"next retry={_utc(run['next_delivery_at'])}")
+        if run.get("delivery_error"):
+            fields.append(f"error={run['delivery_error']}")
+    details = "  ".join(fields)
+    attempt = run.get("delivery_attempts")
+    if delivery == "unknown" and run.get("run_id") and type(attempt) is int:
+        details += (
+            f"\n    Check the destination manually, then /scheduler resolve {attempt} {run['run_id']} sent|unsent. "
+            "Use unsent only if you confirmed non-delivery; it allows a retry."
+        )
+    return details
+
+
+def handle_run_command(action: str, remainder: str) -> tuple[bool, str]:
+    """Shared CLI and Web2 commands, without exposing service control to Web2."""
+    if action == "runs":
+        task = remainder.strip()
+        runs = scheduler_state_mod.list_runs(task_id=task, include_unresolved=True)
+        if not runs:
+            return True, f"No scheduled runs for {task}." if task else "No scheduled runs."
+        lines = ["═══ Recent and Unresolved Scheduler Runs (newest first) ═══"]
+        for run in runs:
+            times = [f"started={_utc(run['started_at'])}"]
+            if run.get("finished_at"):
+                times.append(f"finished={_utc(run['finished_at'])}")
+            lines.append(f"  {run['name']}  {'  '.join(times)}")
+            lines.append(f"    {_run_details(run)}")
+        return True, "\n".join(lines)
+
+    if action == "resolve":
+        match = re.fullmatch(r"([0-9]+)\s([\s\S]+)\s(sent|unsent)", remainder.strip())
+        if match:
+            attempt, run_id, decision = match.groups()
+            try:
+                expected_attempt = int(attempt)
+            except ValueError:
+                expected_attempt = 0
+            if expected_attempt > 0:
+                ok, message = scheduler_state_mod.resolve_delivery(
+                    run_id, decision, expected_attempt=expected_attempt,
+                )
+                return ok, f"{'✓' if ok else '✗'} {message}"
+        return False, (
+            f"Usage: {_RESOLVE_USAGE}\n"
+            "Check the destination first. Use unsent only after confirming non-delivery."
+        )
+
+    return False, f"Expected /scheduler runs [task] or {_RESOLVE_USAGE}."
+
+
 def handle(args: str, agent: Any) -> str:
     """Handle /scheduler commands.
 
@@ -324,11 +403,14 @@ def handle(args: str, agent: Any) -> str:
     Returns:
         Display string, or "" when handled via side-effect prints.
     """
-    raw = args.strip()
-    action, _, remainder = raw.partition(" ")
-    action = action.lower()
+    parts = args.split(maxsplit=1)
+    action = parts[0].lower() if parts else ""
+    remainder = parts[1] if len(parts) == 2 else ""
 
-    if not action:
+    if action in {"runs", "resolve"}:
+        return handle_run_command(action, remainder)[1]
+
+    if not action or action == "status":
         # /scheduler — list status
         lines: list[str] = []
 
@@ -350,11 +432,12 @@ def handle(args: str, agent: Any) -> str:
             for t in sched_tasks:
                 status = "✓" if t["enabled"] else "✗"
                 sched_str = f" @ {t['schedule']}" if t.get("schedule") else ""
-                run_status = str(t.get("status") or "")
-                suffix = f"  [{run_status}]" if run_status else ""
-                lines.append(f"  [{status}] {t['name']}{sched_str}{suffix}")
+                lines.append(f"  [{status}] {t['name']}{sched_str}")
+                if details := _run_details(t):
+                    lines.append(f"    {details}")
         else:
             lines.append("  (no tasks configured)")
+        lines.append("  History: /scheduler runs [task]")
 
         # Blocked runs
         waiting = list_waiting_tasks()
@@ -423,6 +506,9 @@ def handle(args: str, agent: Any) -> str:
     elif action == "help":
         return (
             "/scheduler                 — list reflect tasks, scheduled runs, waiting replies\n"
+            "/scheduler runs [task]     — recent execution, verification and delivery outcomes\n"
+            f"{_RESOLVE_USAGE} — check an unknown delivery manually first; "
+            "unsent allows a retry\n"
             "/scheduler waiting         — list blocked runs with run-id/wait-id and questions\n"
             "/scheduler reply <run-id-or-wait-id> <answer> — resume a waiting run\n"
             "/scheduler start <name>    — start a reflect task (e.g. 'scheduler')\n"

@@ -11,9 +11,13 @@ import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
+import threading
 import time as _time
 import uuid
+from contextlib import contextmanager
 from typing import Optional
 
 from zero_agent.core import checkpoint as checkpoint_store
@@ -23,13 +27,29 @@ from zero_agent.core.config import AgentConfig, default_config_path, load_defaul
 from zero_agent.core.exceptions import ExtensionBootstrapError, LLMError
 from zero_agent.core.types import TaskMode, TerminalEvent, TerminalStatus
 from zero_agent.runners.agent_runner import _consume_agent_run
+from zero_agent.runners import management
 from zero_agent.utils.subagent_registry import (
+    DEADLINE_ENV,
     EXIT_AFTER_ROUND_ENV,
+    MANAGED_AGENT_ID_ENV,
+    MANAGED_GROUP_ENV,
+    MANAGED_TASK_EXITS,
+    OWNER_CHAIN_ENV,
     PARENT_AGENT_ID_ENV,
     REGISTRY_ENV,
     SESSION_ID_ENV,
+    STRICT_FUNC_ENV,
+    WorkerLifetime,
     append_subagent_event,
+    report_worker_result,
+    subagent_record,
+    supervise_cli_worker,
+    take_subagent_cancel,
 )
+from zero_agent.utils.upgrade import pinned_module_argv, reconcile_active_launcher
+
+
+_SUPERVISOR_ENV = "ZERO_AGENT_CLI_SUPERVISOR"
 
 
 _ERROR_TERMINAL_STATUSES = {
@@ -87,6 +107,7 @@ def _consume_prompt(
     expected_artifacts: tuple[str, ...] = (),
     project_id: str = "",
     task_kind: str = "",
+    cancel_event: threading.Event | None = None,
 ) -> TerminalEvent:
     try:
         options = {key: value for key, value in (
@@ -99,7 +120,7 @@ def _consume_prompt(
             reason=type(exc).__name__,
             text=str(exc),
         )
-    return _consume_agent_run(gen, on_chunk)
+    return _consume_agent_run(gen, on_chunk, cancel_event=cancel_event)
 
 
 def _write_task_mode_evidence(agent: ZeroAgent, io_dir: str) -> None:
@@ -127,6 +148,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     Args:
         argv: 命令行参数列表，None 时使用 sys.argv[1:].
     """
+    reconcile_active_launcher()
+    if management.dispatch(sys.argv[1:] if argv is None else argv):
+        return
     parser = _build_parser()
     args = parser.parse_args(argv)
     if (args.output_file or args.project_id or args.task_kind) and (
@@ -138,61 +162,79 @@ def main(argv: Optional[list[str]] = None) -> None:
     if not os.environ.get("ZA_RESUME_CHECKPOINT"):
         os.environ["ZA_AGENT_SESSION_ID"] = f"cli-{uuid.uuid4().hex[:12]}"
 
-    # --func/--task bg 模式：不带 --nobg 时，重新以 --nobg 启动自身并退出
     functional_mode = args.func or args.task
-    if functional_mode and not args.nobg:
-        import subprocess as _sp
-        cmd = [sys.executable, "-m", "zero_agent.runners.cli"]
-        # 传递原有参数
-        if args.config:
-            cmd += ["-c", args.config]
+    if functional_mode:
+        supervisor = os.environ.pop(_SUPERVISOR_ENV, "")
+        io_dir = os.path.abspath(os.path.expanduser(functional_mode))
+        output_path = ""
         if args.func:
-            cmd += ["--func", args.func]
-        if args.task:
-            cmd += ["--task", args.task]
-        if args.quiet:
-            cmd += ["-q"]
-        if args.verbose:
-            cmd += ["-v"]
-        if args.history:
-            cmd += ["--history", args.history]
-        if args.nolog:
-            cmd += ["--nolog"]
-        if args.no_user_tools:
-            cmd += ["--no-user-tools"]
-        if args.llm_no is not None:
-            cmd += ["--llm-no", str(args.llm_no)]
-        if getattr(args, "permission_mode", None):
-            cmd += ["--permission-mode", args.permission_mode]
-        cmd.append("--nobg")
-        child_env = os.environ.copy()
-        for key in ("ZA_RESUME_CHECKPOINT", "ZA_AGENT_SESSION_ID", "ZA_HOT_RESTART"):
-            child_env.pop(key, None)
-        task_dir = os.path.abspath(os.path.expanduser(args.task)) if args.task else ""
-        stderr_target = _sp.DEVNULL
-        stderr_file = None
-        if task_dir:
+            output_path = os.path.splitext(io_dir)[0] + ".out.txt"
+            io_dir = os.path.dirname(io_dir)
+        worker_args = list(sys.argv[1:] if argv is None else argv)
+        if supervisor:
+            def pid_ready(pid):
+                print(pid, flush=True)
+                sys.stdout.close()
+
+            background = supervisor == "background"
+            stderr = None
+            if background and args.task:
+                try:
+                    os.makedirs(io_dir, exist_ok=True)
+                    stderr = open(os.path.join(io_dir, "stderr.log"), "ab")
+                except OSError:
+                    pass
             try:
-                os.makedirs(task_dir, exist_ok=True)
-                stderr_file = open(os.path.join(task_dir, "stderr.log"), "ab")
-                stderr_target = stderr_file
-            except OSError:
-                stderr_target = _sp.DEVNULL
-        try:
-            proc = _sp.Popen(
-                cmd,
-                stdin=_sp.DEVNULL,
-                stdout=_sp.DEVNULL,
-                stderr=stderr_target,
-                start_new_session=True,
-                close_fds=True,
-                env=child_env,
-            )
-        finally:
-            if stderr_file is not None:
-                stderr_file.close()
-        print(f"PID: {proc.pid}")
-        sys.exit(0)
+                raise SystemExit(supervise_cli_worker(
+                    worker_args, io_dir, output_path=output_path,
+                    pid_ready=pid_ready if background else None,
+                    stdout=subprocess.DEVNULL if background else None,
+                    name=os.path.basename(args.func) if args.func else "",
+                    stderr=(stderr or subprocess.DEVNULL) if background else None,
+                ))
+            finally:
+                if stderr is not None:
+                    stderr.close()
+        if not os.environ.get(MANAGED_AGENT_ID_ENV) and (
+            not args.nobg or any(os.environ.get(key) for key in (REGISTRY_ENV, OWNER_CHAIN_ENV, DEADLINE_ENV))
+        ):
+            background = not args.nobg
+            child_env = os.environ.copy()
+            child_env[_SUPERVISOR_ENV] = "background" if background else "foreground"
+            if background:
+                for key in ("ZA_RESUME_CHECKPOINT", "ZA_AGENT_SESSION_ID", "ZA_HOT_RESTART"):
+                    child_env.pop(key, None)
+                worker_args.append("--nobg")
+            lifetime = None
+            try:
+                if not background:
+                    lifetime = WorkerLifetime()
+                    lifetime.extend(child_env)
+                proc = subprocess.Popen(
+                    pinned_module_argv("zero_agent.runners.cli", *worker_args),
+                    stdin=subprocess.DEVNULL if background else None,
+                    stdout=subprocess.PIPE if background else None,
+                    stderr=subprocess.DEVNULL if background else None,
+                    start_new_session=os.name == "posix",
+                    env=child_env, text=True,
+                )
+                if background:
+                    with proc.stdout:
+                        pid = proc.stdout.readline().strip()
+                    if not pid:
+                        print("[Error] Could not start the background worker.", file=sys.stderr)
+                        raise SystemExit(proc.wait() or 1)
+                    print(f"PID: {pid}")
+                    raise SystemExit(0)
+                try:
+                    raise SystemExit(proc.wait())
+                except KeyboardInterrupt:
+                    lifetime.close()
+                    proc.wait(timeout=2)
+                    raise SystemExit(1) from None
+            finally:
+                if lifetime is not None:
+                    lifetime.close()
 
     # 构建配置
     config = _load_config(args)
@@ -277,6 +319,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zero-agent",
         description="ZeroAgent — 干净可复用的自主 Agent 框架",
+        epilog=management.COMMAND_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "-c", "--config",
@@ -858,30 +902,29 @@ def _new_session(agent: ZeroAgent) -> None:
     print("  新会话已开始（后端配置保留）")
 
 
-def _start_subagent_tracking(agent: ZeroAgent, io_dir: str) -> Optional[dict]:
+def _start_subagent_tracking(agent: ZeroAgent, io_dir: str, *, name: str = "", output_path: str = "") -> Optional[dict]:
     """Publish this CLI task to its parent desktop session, when present."""
     registry_path = os.environ.get(REGISTRY_ENV, "").strip()
     session_id = os.environ.get(SESSION_ID_ENV, "").strip()
-    if not registry_path or not session_id:
+    managed_id = os.environ.get(MANAGED_AGENT_ID_ENV, "")
+    if not managed_id and (not registry_path or not session_id):
         return None
 
-    absolute_dir = os.path.abspath(os.path.expanduser(io_dir))
-    now = _time.time()
-    record = {
-        "id": f"subagent-{uuid.uuid4().hex[:12]}",
-        "name": os.path.basename(absolute_dir.rstrip(os.sep)) or "Subagent",
-        "type": "subagent",
-        "status": "running",
-        "created_at": now,
-        "updated_at": now,
-        "reason": "",
-        "parent_id": os.environ.get(PARENT_AGENT_ID_ENV, "").strip(),
-        "pid": os.getpid(),
-        "detached": bool(os.name != "nt" and os.getpid() == os.getpgrp()),
-        "task_dir": absolute_dir,
-        "output_path": os.path.join(absolute_dir, "output.txt"),
-    }
-    if not append_subagent_event(registry_path, record):
+    record = subagent_record(
+        managed_id or f"subagent-{uuid.uuid4().hex}",
+        os.environ.get(PARENT_AGENT_ID_ENV, "").strip(),
+        io_dir,
+        os.getpid(),
+        os.name == "posix" and os.getpid() == os.getpgrp(),
+        name=name,
+        output_path=output_path,
+    )
+    record["cancel_supported"] = True
+    if managed_id:
+        record["managed"] = True
+    # The manager validates the delivery and publishes the only event stream
+    # for its worker, including startup failure and timeout.
+    if not managed_id and not append_subagent_event(registry_path, record):
         return None
 
     config = getattr(agent, "config", None)
@@ -895,8 +938,11 @@ def _start_subagent_tracking(agent: ZeroAgent, io_dir: str) -> Optional[dict]:
 def _finish_subagent_tracking(record: Optional[dict], status: str, reason: str = "") -> None:
     if record is None:
         return
-    record.update({"status": status, "updated_at": _time.time(), "reason": reason})
-    append_subagent_event(os.environ.get(REGISTRY_ENV, ""), dict(record))
+    record.update(status=status, updated_at=_time.time(), reason=reason, terminal=True)
+    if record.get("managed"):
+        report_worker_result(status, reason, terminal=True)
+    else:
+        append_subagent_event(os.environ.get(REGISTRY_ENV, ""), dict(record))
 
 
 def _set_subagent_tracking_status(
@@ -907,7 +953,10 @@ def _set_subagent_tracking_status(
     if record is None:
         return
     record.update({"status": status, "updated_at": _time.time(), "reason": reason})
-    append_subagent_event(os.environ.get(REGISTRY_ENV, ""), dict(record))
+    if record.get("managed"):
+        report_worker_result(status, reason, terminal=False)
+    else:
+        append_subagent_event(os.environ.get(REGISTRY_ENV, ""), dict(record))
 
 
 def _run_task_mode(
@@ -917,16 +966,51 @@ def _run_task_mode(
     resume_prompt: Optional[str] = None,
 ) -> None:
     """Run one task and report start/finish to a parent desktop session."""
-    record = _start_subagent_tracking(agent, io_dir)
-    try:
+    with _tracked_subagent(agent, io_dir) as (record, cancel_event):
         _run_task_mode_impl(
             agent,
             io_dir,
             history_file,
             record,
             resume_prompt=resume_prompt,
+            cancel_event=cancel_event,
         )
+
+
+@contextmanager
+def _tracked_subagent(agent: ZeroAgent, io_dir: str, *, name: str = "", output_path: str = ""):
+    record = _start_subagent_tracking(agent, io_dir, name=name, output_path=output_path)
+    self_reporting = record is not None and not record.get("managed")
+    cancel_event = threading.Event() if self_reporting else None
+    stop_watcher = threading.Event()
+    watcher = None
+    if self_reporting:
+        def watch_cancel(registry_path, agent_id):
+            while not stop_watcher.wait(0.1):
+                if take_subagent_cancel(registry_path, agent_id):
+                    cancel_event.set()
+                    agent.abort()
+                    return
+
+        watcher = threading.Thread(
+            target=watch_cancel, args=(os.environ[REGISTRY_ENV], record["id"]),
+            daemon=True,
+        )
+        watcher.start()
+
+    previous_sigterm = None
+    if (os.environ.get(MANAGED_GROUP_ENV) == "1"
+            and threading.current_thread() is threading.main_thread()):
+        # Unwind active tool generators before the outer owner escalates.
+        def interrupt(_signum, _frame):
+            raise KeyboardInterrupt
+
+        previous_sigterm = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield record, cancel_event
     except SystemExit as exc:
+        if record and record.get("terminal"):
+            raise
         code = exc.code
         if code in (None, 0):
             reason = str(record.get("reason") or "") if record else ""
@@ -935,10 +1019,22 @@ def _run_task_mode(
             _finish_subagent_tracking(record, "failed", str(code))
         raise
     except BaseException as exc:
-        _finish_subagent_tracking(record, "failed", f"{type(exc).__name__}: {exc}")
+        if not record or not record.get("terminal"):
+            if isinstance(exc, KeyboardInterrupt):
+                _finish_subagent_tracking(record, "cancelled", "keyboard_interrupt")
+            else:
+                _finish_subagent_tracking(record, "failed", f"{type(exc).__name__}: {exc}")
         raise
     else:
-        _finish_subagent_tracking(record, "completed")
+        if not record or not record.get("terminal"):
+            _finish_subagent_tracking(record, "completed")
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        stop_watcher.set()
+        if watcher is not None:
+            watcher.join()
+            take_subagent_cancel(os.environ[REGISTRY_ENV], record["id"])
 
 
 def _run_task_mode_impl(
@@ -947,6 +1043,7 @@ def _run_task_mode_impl(
     history_file: Optional[str] = None,
     subagent_record: Optional[dict] = None,
     resume_prompt: Optional[str] = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """文件 I/O 批量模式：GA 兼容的持续子 agent 协作.
 
@@ -1022,7 +1119,7 @@ def _run_task_mode_impl(
                 output_lines.append(chunk)
 
         try:
-            terminal = _consume_prompt(agent, raw, on_chunk)
+            terminal = _consume_prompt(agent, raw, on_chunk, cancel_event=cancel_event)
         except KeyboardInterrupt:
             agent.abort()
             output_lines.append("\n[Interrupted]")
@@ -1048,7 +1145,20 @@ def _run_task_mode_impl(
             with open(output_md, "w", encoding="utf-8") as f:
                 f.write("".join(output_lines) + "\n\n[ROUND END]\n")
 
+        # A managed single-round task has no reply loop. Partial text is
+        # not a delivery, even when the ordinary interactive mode exits 0.
+        if os.environ.get(MANAGED_AGENT_ID_ENV) and (
+            terminal.status != TerminalStatus.WAITING or os.environ.get(EXIT_AFTER_ROUND_ENV) == "1"
+        ):
+            exit_code = MANAGED_TASK_EXITS.get(terminal.status.value)
+            if exit_code is not None:
+                _finish_subagent_tracking(subagent_record, terminal.status.value, terminal.reason)
+                sys.exit(exit_code)
+        if cancel_event is not None and cancel_event.is_set():
+            _finish_subagent_tracking(subagent_record, "cancelled", "user_cancelled")
+            return
         if failed:
+            _finish_subagent_tracking(subagent_record, terminal.status.value, terminal.reason)
             sys.exit(1)
 
         # 消费 stale _stop (已经成功停下来了, 避免打断下次 reply)
@@ -1061,7 +1171,11 @@ def _run_task_mode_impl(
         _set_subagent_tracking_status(subagent_record, "waiting")
         reply = None
         for _ in range(300):
-            _time.sleep(2)
+            if cancel_event is None:
+                _time.sleep(2)
+            elif cancel_event.wait(2):
+                _finish_subagent_tracking(subagent_record, "cancelled", "user_cancelled")
+                return
             reply = consume_file(io_dir, "reply.txt")
             if reply:
                 break
@@ -1096,15 +1210,30 @@ def _run_func_mode(
         history_file: 可选的对话历史 JSON 文件路径.
         resume_prompt: 热重启后的续跑提示（跳过文件与历史读取）.
     """
+    out_path = os.path.splitext(prompt_file)[0] + ".out.txt"
+    if resume_prompt:
+        out_path = str(agent.checkpoint_context.get("out_path") or out_path)
+    with _tracked_subagent(
+        agent, os.path.dirname(prompt_file), name=os.path.basename(prompt_file), output_path=out_path,
+    ) as (record, cancel_event):
+        terminal = _run_func_mode_impl(
+            agent, prompt_file, history_file, resume_prompt, out_path, cancel_event,
+        )
+        _finish_subagent_tracking(record, terminal.status.value, terminal.reason)
+    if os.environ.get(STRICT_FUNC_ENV) == "1" and terminal.status != TerminalStatus.COMPLETED:
+        sys.exit(MANAGED_TASK_EXITS.get(terminal.status.value, 1))
+    if terminal.status in _ERROR_TERMINAL_STATUSES or terminal.reason == "keyboard_interrupt":
+        sys.exit(1)
+
+
+def _run_func_mode_impl(
+    agent, prompt_file, history_file, resume_prompt, out_path, cancel_event=None,
+) -> TerminalEvent:
     import os
     import json as _json
 
     if resume_prompt:
         prompt = resume_prompt
-        out_path = str(
-            agent.checkpoint_context.get("out_path")
-            or os.path.splitext(prompt_file)[0] + ".out.txt"
-        )
     else:
         # 加载历史
         if history_file and os.path.isfile(history_file):
@@ -1117,8 +1246,6 @@ def _run_func_mode(
 
         with open(prompt_file, encoding="utf-8") as f:
             prompt = f.read()
-
-        out_path = os.path.splitext(prompt_file)[0] + ".out.txt"
 
     # 设置 peer_hint = False, task_dir = None (无干预文件)
     agent.config.peer_hint = False
@@ -1133,25 +1260,23 @@ def _run_func_mode(
             output_lines.append(chunk)
 
     try:
-        terminal = _consume_prompt(agent, prompt, on_chunk)
+        terminal = _consume_prompt(agent, prompt, on_chunk, cancel_event=cancel_event)
     except KeyboardInterrupt:
         agent.abort()
         output_lines.append("\n[Interrupted]")
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("".join(output_lines) + "\n\n[ROUND END]\n")
-        sys.exit(1)
+        return TerminalEvent(status=TerminalStatus.CANCELLED, reason="keyboard_interrupt")
 
     terminal_message = _terminal_message(terminal)
     if terminal_message and terminal.status != TerminalStatus.COMPLETED:
         output_lines.append(f"\n[{terminal.status.value}] {terminal_message}\n")
-    failed = terminal.status in _ERROR_TERMINAL_STATUSES
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("".join(output_lines) + "\n\n[ROUND END]\n")
     print(f"\n[Func Mode] 输出已写入: {out_path}")
 
-    if failed:
-        sys.exit(1)
+    return terminal
 
 
 def _format_llm_error(exc: LLMError) -> str:

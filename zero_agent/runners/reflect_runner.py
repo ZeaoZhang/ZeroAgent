@@ -12,16 +12,142 @@ Usage:
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import os
 import sys
 import threading
+import time
 from typing import Any, Callable, Optional
+
 from zero_agent.core.types import TerminalEvent, TerminalStatus
 from zero_agent.reflect.scheduler_state import ScheduledRun
 from zero_agent.runners.agent_runner import _consume_agent_run
+from zero_agent.utils.subagent_registry import ScheduledChildScope, WorkerLifetime, scheduled_child_scope
 
 logger = logging.getLogger(__name__)
+
+_EXHAUSTED = TerminalEvent(
+    status=TerminalStatus.BUDGET_EXHAUSTED,
+    reason="scheduled_budget_exhausted",
+)
+_STOPPED = TerminalEvent(status=TerminalStatus.CANCELLED, reason="runner_stopped")
+
+
+def _write_chunk(chunk: Any) -> None:
+    if isinstance(chunk, str):
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+
+
+class _ScheduledCancellation(threading.Event):
+    """Per-attempt cancellation event for the existing generator consumer.
+
+    Check the monotonic deadline on both sides of next(), even when the timer
+    thread hasn't run yet. The timer is for waking a blocked agent, not for
+    running the generator or closing it from another thread.
+    """
+
+    def __init__(self, seconds: float | None) -> None:
+        super().__init__()
+        self.deadline = None if seconds is None else time.monotonic() + seconds
+        self._lock = threading.RLock()
+        self._agent: Any = None
+        self._reason: TerminalEvent | None = None
+        self._children: WorkerLifetime | None = None
+
+    def is_set(self) -> bool:
+        return super().is_set() or (
+            self.deadline is not None and time.monotonic() >= self.deadline
+        )
+
+    def interruption(self) -> TerminalEvent | None:
+        return (self._reason or _EXHAUSTED) if self.is_set() else None
+
+    def interrupt(self, reason: TerminalEvent) -> None:
+        with self._lock:
+            if super().is_set():
+                return
+            self._reason = self.interruption() or reason
+            self.set()
+            self.close_children()
+            abort = getattr(self._agent, "abort", None)
+            if callable(abort):
+                try:
+                    abort()
+                except Exception:
+                    logger.warning("中止定时任务失败", exc_info=True)
+
+    def bind_children(self, children: WorkerLifetime) -> None:
+        with self._lock:
+            self._children = children
+            if self.is_set():
+                self.close_children()
+
+    def close_children(self) -> None:
+        with self._lock:
+            if self._children is not None:
+                self._children.close()
+                self._children = None
+
+    def execute(self, agent: Any, task: ScheduledRun) -> TerminalEvent:
+        kwargs = dict(
+            record_activity=False,
+            expected_artifacts=tuple(task.expected_artifacts or ()),
+            project_id=task.project_id,
+            task_kind=task.task_kind,
+        )
+        # Adapt legacy signatures before calling run. A TypeError from inside
+        # the agent must never replay a task that may already have side effects.
+        try:
+            signature = inspect.signature(agent.run)
+        except (TypeError, ValueError):
+            pass
+        else:
+            try:
+                signature.bind(task, **kwargs)
+            except TypeError:
+                del kwargs["project_id"], kwargs["task_kind"]
+
+        timer = None
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return self._reason or _EXHAUSTED
+            timer = threading.Timer(remaining, self.interrupt, args=(_EXHAUSTED,))
+            timer.daemon = True
+            timer.start()
+        gen = None
+        try:
+            with self._lock:
+                if cause := self.interruption():
+                    return cause
+                self._agent = agent
+            gen = agent.run(task, **kwargs)
+            result = _consume_agent_run(gen, _write_chunk, cancel_event=self)
+        except KeyboardInterrupt:
+            result = TerminalEvent(
+                status=TerminalStatus.CANCELLED, reason="keyboard_interrupt",
+            )
+            self.interrupt(result)
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:
+                    logger.warning("关闭定时任务生成器失败", exc_info=True)
+        except Exception as exc:
+            result = TerminalEvent(
+                status=TerminalStatus.FAILED, reason=type(exc).__name__, text=str(exc),
+            )
+        finally:
+            # Serialize disarming with abort, before closing/reusing the agent.
+            with self._lock:
+                self._agent = None
+                cause = self.interruption()
+            if timer is not None:
+                timer.cancel()
+                timer.join()
+        return cause or result
 
 
 class ReflectRunner:
@@ -62,6 +188,7 @@ class ReflectRunner:
         self._mtime: float = 0.0
         self._running = False
         self._stop_event = threading.Event()
+        self._scheduled_cancel: _ScheduledCancellation | None = None
 
     def _load_module(self) -> Any:
         """加载或热重载 reflect 模块.
@@ -206,7 +333,9 @@ class ReflectRunner:
             logger.exception("为定时任务创建独立 agent 失败，回退到共享 agent")
             return None
 
-    def _restore_scheduled_checkpoint(self, run: ScheduledRun, agent: Any) -> bool:
+    def _restore_scheduled_checkpoint(
+        self, run: ScheduledRun, agent: Any, cancel: _ScheduledCancellation,
+    ) -> bool:
         """Restore the durable checkpoint that belongs to one scheduled run.
 
         Each scheduled run owns a checkpoint session id, so a waiting run can
@@ -225,6 +354,8 @@ class ReflectRunner:
             run.checkpoint_session_id,
         )
         data = checkpoint_store.load(path)
+        if cancel.is_set():
+            return False
         if not data:
             logger.error("无法恢复 %s: 检查点不存在 %s", run.task_id, path)
             return False
@@ -244,6 +375,13 @@ class ReflectRunner:
 
     def _run_scheduled(self, run: ScheduledRun) -> TerminalEvent:
         """Execute one durable scheduled run in an isolated agent/checkpoint."""
+        started = time.monotonic()
+        run.execution_elapsed = None
+
+        cancel = _ScheduledCancellation(run.budget_seconds)
+        if cause := cancel.interruption():
+            run.execution_elapsed = time.monotonic() - started
+            return cause
 
         base_config = getattr(self.agent, "config", None)
         previous_session_id: Any = None
@@ -253,16 +391,23 @@ class ReflectRunner:
             previous_session_id = getattr(base_config, "_checkpoint_session_id", None)
             base_config._checkpoint_session_id = run.checkpoint_session_id
 
-        run_agent = self._build_scheduled_agent()
-        owns_agent = run_agent is not None
-        if run_agent is None:
-            run_agent = self.agent
-        run_config = getattr(run_agent, "config", None)
-        if run_config is not None and run.checkpoint_session_id:
-            run_config._checkpoint_session_id = run.checkpoint_session_id
+        run_agent = None
+        self._scheduled_cancel = cancel
         try:
+            if self._stop_event.is_set():
+                return _STOPPED
+            run_agent = self._build_scheduled_agent()
+            agent = self.agent if run_agent is None else run_agent
+            run_config = getattr(agent, "config", None)
+            if run_config is not None and run.checkpoint_session_id:
+                run_config._checkpoint_session_id = run.checkpoint_session_id
+            if cause := cancel.interruption():
+                return cause
             if run.kind == "resume":
-                if not self._restore_scheduled_checkpoint(run, run_agent):
+                restored = self._restore_scheduled_checkpoint(run, agent, cancel)
+                if cause := cancel.interruption():
+                    return cause
+                if not restored:
                     return TerminalEvent(
                         status=TerminalStatus.FAILED,
                         reason="checkpoint_missing",
@@ -273,12 +418,59 @@ class ReflectRunner:
                     )
             else:
                 # Never inherit a pending wait from an unrelated run.
-                clear_pending = getattr(run_agent, "clear_pending_task", None)
+                clear_pending = getattr(agent, "clear_pending_task", None)
                 if callable(clear_pending):
                     clear_pending()
-            return self._run_task(run, agent=run_agent)
+            self._apply_module_write_roots(agent)
+            registry_path = run.child_registry_path
+            if registry_path:
+                registry_path = os.path.abspath(registry_path)
+                try:
+                    os.makedirs(os.path.dirname(registry_path), mode=0o700, exist_ok=True)
+                except OSError as exc:
+                    return TerminalEvent(
+                        status=TerminalStatus.FAILED,
+                        reason="child_registry_unavailable", text=str(exc),
+                    )
+            lifetime = WorkerLifetime(directory=os.path.dirname(registry_path) if registry_path else None)
+            cancel.bind_children(lifetime)
+            token = scheduled_child_scope.set(ScheduledChildScope(
+                cancel.deadline, registry_path, run.checkpoint_session_id, run.run_id, lifetime,
+            ))
+            overrides = {}
+            if run_config is not None and registry_path:
+                overrides.update(
+                    _desktop_subagent_registry_path=registry_path,
+                    _desktop_session_id=run.checkpoint_session_id,
+                    _desktop_agent_id=run.run_id,
+                )
+            missing = object()
+            original = {key: getattr(run_config, key, missing) for key in overrides}
+            try:
+                for key, value in overrides.items():
+                    setattr(run_config, key, value)
+                return cancel.execute(agent, run)
+            finally:
+                run.execution_elapsed = time.monotonic() - started
+                cancel.close_children()
+                scheduled_child_scope.reset(token)
+                # A YAML reload may have copied these runtime attributes.
+                configs = [run_config]
+                current = getattr(agent, "config", None)
+                if current is not None and current is not run_config:
+                    configs.append(current)
+                for config in configs:
+                    for key, value in original.items():
+                        if value is not missing:
+                            setattr(config, key, value)
+                        elif hasattr(config, key):
+                            delattr(config, key)
         finally:
-            if owns_agent:
+            if run.execution_elapsed is None:
+                run.execution_elapsed = time.monotonic() - started
+            cancel.close_children()
+            self._scheduled_cancel = None
+            if run_agent is not None:
                 close = getattr(run_agent, "close", None)
                 if callable(close):
                     try:
@@ -295,42 +487,16 @@ class ReflectRunner:
                     except AttributeError:
                         pass
 
-    def _run_task(self, task: Any, agent: Any = None) -> TerminalEvent:
+    def _run_task(self, task: Any) -> TerminalEvent:
         """Execute one reflect task and retain the typed terminal return."""
-        run_agent = agent or self.agent
-        self._apply_module_write_roots(run_agent)
-        scheduled = task if isinstance(task, ScheduledRun) else None
-        kwargs: dict[str, Any] = {"record_activity": False}
-        if scheduled is not None:
-            kwargs.update(
-                expected_artifacts=tuple(scheduled.expected_artifacts or ()),
-                project_id=scheduled.project_id,
-                task_kind=scheduled.task_kind,
-            )
+        if isinstance(task, ScheduledRun):
+            return self._run_scheduled(task)
+        self._apply_module_write_roots()
         try:
-            if scheduled is not None:
-                try:
-                    gen = run_agent.run(task, **kwargs)
-                except TypeError:
-                    # Never drop the expected-artifact contract for a
-                    # scheduled run; only loosen the optional routing kwargs.
-                    try:
-                        gen = run_agent.run(
-                            task,
-                            record_activity=False,
-                            expected_artifacts=kwargs["expected_artifacts"],
-                        )
-                    except TypeError as exc:
-                        return TerminalEvent(
-                            status=TerminalStatus.FAILED,
-                            reason="TypeError",
-                            text=str(exc),
-                        )
-            else:
-                try:
-                    gen = run_agent.run(task, record_activity=False)
-                except TypeError:
-                    gen = run_agent.run(task)
+            try:
+                gen = self.agent.run(task, record_activity=False)
+            except TypeError:
+                gen = self.agent.run(task)
         except Exception as exc:
             return TerminalEvent(
                 status=TerminalStatus.FAILED,
@@ -338,15 +504,10 @@ class ReflectRunner:
                 text=str(exc),
             )
 
-        def on_chunk(chunk: Any) -> None:
-            if isinstance(chunk, str):
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
-
         try:
-            return _consume_agent_run(gen, on_chunk)
+            return _consume_agent_run(gen, _write_chunk)
         except KeyboardInterrupt:
-            run_agent.abort()
+            self.agent.abort()
             logger.info("Reflect 任务被中断: %s", task[:80])
             return TerminalEvent(
                 status=TerminalStatus.CANCELLED,
@@ -429,10 +590,7 @@ class ReflectRunner:
 
             # 有任务，执行
             logger.info("Reflect 触发任务: %s", task[:120])
-            if isinstance(task, ScheduledRun):
-                result = self._run_scheduled(task)
-            else:
-                result = self._run_task(task)
+            result = self._run_task(task)
             try:
                 self._call_on_done(result)
             except Exception:
@@ -457,3 +615,6 @@ class ReflectRunner:
         """停止 reflect 循环.（可从其他线程调用）"""
         self._running = False
         self._stop_event.set()
+        cancel = self._scheduled_cancel
+        if cancel is not None:
+            cancel.interrupt(_STOPPED)

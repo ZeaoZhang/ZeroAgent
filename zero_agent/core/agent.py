@@ -401,7 +401,6 @@ class ZeroAgent:
         # 否则插件工具会注册进随后被丢弃的 registry
         self.extensions = self._init_extensions()
         self._extension_topology_state = self._extension_topology_value()
-        self._mcp_signature = hot_restart.file_signature(self._mcp_path())
         self._core_signature = hot_restart.process_signature()
         self._core_restart_blocked_sig = ""
         self._hot_restart_hook: Optional[Any] = None
@@ -1516,6 +1515,7 @@ class ZeroAgent:
         try:
             if enabled:
                 runtime.load_all()
+            self._mcp_signature = self._mcp_discovery_signature(runtime.home) if enabled else None
             self._sync_builtin_extensions(runtime, enabled)
         except Exception:
             try:
@@ -1634,15 +1634,35 @@ class ZeroAgent:
             str(self.config.browser_tools or "auto"),
         )
 
-    def _mcp_path(self) -> Optional[Path]:
-        """Return ``<extensions.home>/mcp.json`` for the live runtime."""
+    @staticmethod
+    def _mcp_discovery_signature(
+        home: Path, previous: tuple[str, tuple] | None = None,
+    ) -> tuple[str, tuple]:
+        """Track MCP settings and local grants without authenticating or connecting."""
+        config_signature = hot_restart.file_signature(home / "mcp.json")
+        if config_signature == "missing":
+            return config_signature, ()
 
-        extensions = getattr(self, "extensions", None)
-        if extensions is None:
-            return None
-        return Path(extensions.home) / "mcp.json"
+        from zero_agent.extensions.builtin import mcp_oauth
 
-    def _apply_extension_topology(self) -> bool:
+        if previous is not None and previous[0] == config_signature:
+            names = (name for name, _ in previous[1])
+        else:
+            from zero_agent.extensions.builtin import mcp_client
+            from zero_agent.extensions.mcp_errors import McpError
+
+            try:
+                servers = mcp_client.read_servers(home)
+            except McpError:
+                return config_signature, ()
+            names = (
+                name for name, server in servers.items()
+                if mcp_client.enabled(server) and "oauth" in server
+            )
+        grants = tuple((name, mcp_oauth.authorization_signature(home, name)) for name in names)
+        return config_signature, grants
+
+    def _apply_extension_topology(self, *, force_mcp: bool = False) -> bool:
         """Apply extension enable/home/browser changes at a turn boundary."""
 
         extensions = getattr(self, "extensions", None)
@@ -1660,15 +1680,20 @@ class ZeroAgent:
         force_names = {"skills_index", "mcp_client"} if (
             home_changed or enabled_changed
         ) else set()
+        if force_mcp and new_enabled:
+            force_names.add("mcp_client")
         if browser_changed:
             # browser_tools 的 setup 在安装时就按 extensions.browser 决定注册什么；
             # 不强制重装的话 auto↔on↔off 的切换会被当成「已应用」而静默不生效。
             force_names.add("browser_tools")
+        if "mcp_client" in force_names:
+            self._mcp_signature = (
+                self._mcp_discovery_signature(extensions.home) if new_enabled else None
+            )
         self._sync_builtin_extensions(extensions, new_enabled, force_names=force_names)
         if new_enabled:
             extensions.sync_plugins(force=home_changed)
         self._extension_topology_state = (new_enabled, new_home, new_browser)
-        self._mcp_signature = hot_restart.file_signature(self._mcp_path())
         return True
 
     def _reload_builtin_extension(self, name: str) -> bool:
@@ -1733,7 +1758,7 @@ class ZeroAgent:
         """Hot-sync config, extensions, plugins, MCP and core code at a boundary.
 
         Args:
-            force: True 时无视签名强制重载插件（手动 ``/update workflow``）.
+            force: True 时无视签名重载插件和 MCP（手动 ``/update workflow``）.
             allow_core_restart: False 时只做非核心同步（``run()`` 入口用，
                 此时新任务的 contract 还不存在，不能写 running checkpoint）.
 
@@ -1762,7 +1787,7 @@ class ZeroAgent:
 
         extensions = getattr(self, "extensions", None)
         if self._extension_topology_value() != self._extension_topology_state:
-            report["topology"] = self._apply_extension_topology()
+            report["topology"] = self._apply_extension_topology(force_mcp=force)
             report["tools_changed"] = True
         elif (
             extensions is not None
@@ -1773,9 +1798,10 @@ class ZeroAgent:
             report["plugins"] = plugins
             if plugins.get("loaded") or plugins.get("reloaded") or plugins.get("removed"):
                 report["tools_changed"] = True
-            mcp_path = self._mcp_path()
-            mcp_signature = hot_restart.file_signature(mcp_path)
-            if mcp_path is not None and mcp_signature != self._mcp_signature:
+            mcp_signature = self._mcp_discovery_signature(
+                extensions.home, None if force else self._mcp_signature,
+            )
+            if mcp_signature != self._mcp_signature or (force and mcp_signature[0] != "missing"):
                 report["mcp"] = self._reload_builtin_extension("mcp_client")
                 self._mcp_signature = mcp_signature
                 report["tools_changed"] = True

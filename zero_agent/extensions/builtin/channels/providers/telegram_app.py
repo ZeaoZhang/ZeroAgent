@@ -1,6 +1,6 @@
 """Telegram Bot 前端 for ZeroAgent.
 
-使用 python-telegram-bot 库。适配 ZeroAgent 的 AgentRunner 接口。
+使用 python-telegram-bot 库。每次更新绑定到对应的渠道会话。
 
 Usage:
     python -m zero_agent.extensions.builtin.channels.providers.telegram_app
@@ -9,22 +9,15 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import queue as Q
 import re
 import sys
-import threading
 import time
 import random
 import uuid
 
-_PROJECT_ROOT =os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
-_TEMP_DIR = os.path.join(_PROJECT_ROOT, "temp")
-
 # —— Agent setup ——
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
 from zero_agent.extensions.builtin.channels.common import (
     channel_is_linked,
     PROMPT_CAPABILITY_FILE_DELIVERY,
@@ -32,9 +25,7 @@ from zero_agent.extensions.builtin.channels.common import (
     TELEGRAM_MENU_COMMANDS,
     clean_reply,
     ensure_single_instance,
-    resolve_output_files,
-    runner_workspace_dir,
-    format_restore,
+    output_files,
     group_chats_allowed,
     load_keys,
     public_access,
@@ -44,17 +35,20 @@ from zero_agent.extensions.builtin.channels.common import (
     extract_waiting_event,
     terminal_reply_text,
     terminal_output_text,
+    terminal_attachment_notice,
     terminal_notice,
 )
-from zero_agent.extensions.builtin.channels.shared.continue_cmd import handle_frontend_command, reset_conversation
-from zero_agent.extensions.builtin.channels.shared.btw_cmd import handle_frontend_command as handle_btw_frontend_command
-from zero_agent.extensions.builtin.channels.shared.review_cmd import handle as handle_review_command
+from zero_agent.extensions.builtin.channels.shared.session_router import ChannelSession, SessionRouter
 
 _KEYS = load_keys()
 
-za = ZeroAgent()
-runner = AgentRunner(za)
-runner.verbose = False
+
+def _bot_id(token):
+    prefix, sep, _ = str(token or "").partition(":")
+    return prefix if sep and prefix.isascii() and prefix.isdigit() else None
+
+
+router = SessionRouter("telegram", _bot_id(_KEYS.get("tg_bot_token")))
 
 # Normalize to strings: config/env give IDs as strings while Telegram events
 # carry ints, so a raw set comparison silently rejects the owner.
@@ -63,14 +57,44 @@ ALLOWED = {str(item).strip() for item in _KEYS.get("tg_allowed_users", []) if st
 
 def _unauthorized(uid) -> bool:
     """Only an explicit '*' is public; every other allow list is exact-match."""
-    return not public_access(ALLOWED) and str(uid) not in ALLOWED
+    return uid is None or (not public_access(ALLOWED) and str(uid) not in ALLOWED)
 
 
-def _group_blocked(update) -> bool:
-    """Private-chat-only by default; group chats need an explicit opt-in."""
-    chat = getattr(update, "effective_chat", None)
-    chat_type = getattr(chat, "type", "private")
-    return chat_type != "private" and not group_chats_allowed()
+async def _bind_update(update, query=None) -> ChannelSession | None:
+    """Authorize before opening the conversation, including on button presses."""
+    if not channel_is_linked("telegram"):
+        return None
+    uid = getattr(update.effective_user, "id", None)
+    message = query.message if query is not None else update.message
+    # Telegram represents messages sent on behalf of a chat with a shared
+    # identity. Only a personal sender can own a request or accept a reply.
+    if (_unauthorized(uid) or getattr(update.effective_user, "is_bot", False)
+            or (query is None and getattr(message, "sender_chat", None) is not None)):
+        if query is not None:
+            await query.answer("no", show_alert=True)
+        elif message is not None:
+            await message.reply_text("no")
+        return None
+    chat = update.effective_chat or getattr(message, "chat", None)
+    group = getattr(chat, "type", "private") != "private"
+    chat_id = getattr(chat, "id", None)
+    if message is None or (group and (not chat_id or not group_chats_allowed())):
+        if query is not None:
+            await query.answer("no", show_alert=True)
+        return None
+    message_id = getattr(message, "message_id", "")
+    # Telegram also marks ordinary group replies with a thread ID. Only a
+    # forum topic is a separate conversation.
+    topic = getattr(message, "message_thread_id", None) if getattr(message, "is_topic_message", True) else None
+    if query is not None:
+        # A menu can have several clicks on the same Telegram message.
+        message_id = f"callback:{query.id}"
+    return router.bind(
+        chat_id or uid, uid, group=group,
+        topic=topic or "",
+        message_id=message_id,
+    )
+
 
 # —— Telegram SDK ——
 try:
@@ -104,7 +128,7 @@ _ASK_CANCEL_ACTION = "none"
 _ASK_MULTI_DONE_ACTION = "done"
 _ASK_TOGGLE_ACTION = "toggle"
 _ASK_CANCEL_LABEL = "none of these above"
-_ASK_CANCEL_PROMPT = "已取消选择, 请直接发送下一步操作。"
+_ASK_CANCEL_PROMPT = "已取消选择, 请直接回复 /reply {wait_id} <回答> 或使用 /cancel。"
 _ASK_MULTI_HINT = "可多选: 点选项目后点击 Done 提交。"
 _ASK_MULTI_EMPTY_HINT = "请至少选择一项, 或选择 none of these above。"
 _LLM_MENU_PROMPT = "请选择要切换的 LLM:"
@@ -175,31 +199,10 @@ def _markdown_safe_segments(text, limit=None):
     return parts
 
 
-def _resolve_files(paths):
-    files, seen = [], set()
-    for fpath in paths:
-        if not os.path.isabs(fpath):
-            fpath = os.path.join(_TEMP_DIR, fpath)
-        if fpath in seen or not os.path.exists(fpath):
-            continue
-        files.append(fpath)
-        seen.add(fpath)
-    return files
-
-
 def _render_file_markers(text):
     def repl(match):
         return os.path.basename(match.group(1))
     return re.sub(r"\[FILE:([^\]]+)\]", repl, text or "").strip()
-
-
-def _files_from_text(text, workspace_dir=None):
-    cleaned = clean_reply(text) if (text or "").strip() else ""
-    return resolve_output_files(
-        cleaned,
-        workspace_dir=workspace_dir or runner_workspace_dir(runner),
-        fallback_dirs=(_TEMP_DIR,),
-    )
 
 
 async def _send_files(root_msg, files):
@@ -224,10 +227,6 @@ async def _send_files(root_msg, files):
             await root_msg.reply_text("⚠️ 文件发送失败: " + "、".join(failed))
         except Exception as exc:
             print(f"[Telegram] failed to report file delivery errors: {exc}", flush=True)
-
-
-async def _send_files_from_text(root_msg, text):
-    await _send_files(root_msg, _files_from_text(text))
 
 
 def _escape_pre(text):
@@ -287,9 +286,10 @@ def _is_not_modified_error(exc):
 
 def _extract_ask_user_event(item):
     event = extract_waiting_event(item)
-    if not event or not event["candidates"]:
+    if not event or not event["candidates"] or not item.get("wait_id"):
         return None
     return {
+        "wait_id": item["wait_id"],
         "question": event["question"],
         "candidates": event["candidates"],
         "multi": bool(_MULTI_SELECT_RE.search(event["question"])),
@@ -339,27 +339,30 @@ def _parse_menu_callback_data(data, prefix):
     return menu_id, action
 
 
-def _parse_ask_callback_data(data):
-    return _parse_menu_callback_data(data, _ASK_CALLBACK_PREFIX)
+def _menu_owner(session: ChannelSession):
+    # One current keyboard of each kind per actor and session. A newer
+    # question supersedes the previous keyboard even in the same session.
+    return session.session_id, session.actor_id
 
 
-def _normalize_ask_menu_event(stored):
-    if isinstance(stored, dict):
-        candidates = stored.get("candidates") or []
-        return {
-            "question": str(stored.get("question") or "请选择下一步操作：").strip() or "请选择下一步操作：",
-            "candidates": [str(c).strip() for c in candidates if str(c).strip()],
-            "multi": bool(stored.get("multi")),
-            "selected": [int(idx) for idx in stored.get("selected", []) if isinstance(idx, int)],
-        }
-    if isinstance(stored, (list, tuple)):
-        return {
-            "question": "请选择下一步操作：",
-            "candidates": [str(c).strip() for c in stored if str(c).strip()],
-            "multi": False,
-            "selected": [],
-        }
-    return None
+async def _bound_menu(update, store, prefix):
+    query = update.callback_query
+    if query is None:
+        return None
+    session = await _bind_update(update, query)
+    if session is None:
+        return None
+    menu_id, action = _parse_menu_callback_data(query.data, prefix)
+    if not menu_id:
+        await query.answer("菜单无效")
+        return None
+    menu = store.get(_menu_owner(session))
+    if not menu or menu["menu_id"] != menu_id:
+        # A different member may have clicked the owner's keyboard. Do not
+        # remove or edit it on a mismatch.
+        await query.answer("菜单已过期")
+        return None
+    return session, menu_id, menu, action
 
 
 def _render_ask_user_result(event, selected=None, cancelled=False):
@@ -398,41 +401,43 @@ async def _edit_ask_user_result(query, event, selected=None, cancelled=False):
         await _clear_ask_reply_markup(query)
 
 
-async def _send_ask_user_menu(root_msg, event):
+async def _send_ask_user_menu(root_msg, event, session):
     menu_id = uuid.uuid4().hex[:16]
     candidates = event["candidates"]
     multi = bool(event.get("multi"))
-    _ask_menu_store[menu_id] = {
-        "question": event["question"],
-        "candidates": list(candidates),
-        "multi": multi,
+    owner = _menu_owner(session)
+    _ask_menu_store[owner] = {
+        **event,
+        "menu_id": menu_id,
         "selected": [],
     }
-    prompt = f"{event['question']}\n\n{_ASK_MULTI_HINT}" if multi else event["question"]
+    prompt = event["question"]
+    if multi:
+        prompt += f"\n\n{_ASK_MULTI_HINT}"
+    prompt += f"\n请回复: /reply {event['wait_id']} <回答>"
     try:
         await root_msg.reply_text(
             prompt,
             reply_markup=_build_ask_user_markup(menu_id, candidates, multi=multi),
         )
     except Exception as exc:
-        _ask_menu_store.pop(menu_id, None)
+        if _ask_menu_store.get(owner, {}).get("menu_id") == menu_id:
+            _ask_menu_store.pop(owner)
         print(f"[TG ask_user menu error] {type(exc).__name__}: {exc}", flush=True)
-        fallback = event["question"] + "\n" + "\n".join(f"- {c}" for c in candidates)
+        fallback = prompt + "\n" + "\n".join(f"- {c}" for c in candidates)
         await root_msg.reply_text(fallback)
 
 
 # —— Telegram 流式会话 ——
 
 class _TelegramStreamSession:
-    def __init__(self, root_msg, workspace_dir=None):
+    def __init__(self, root_msg):
         self.root_msg = root_msg
-        self.workspace_dir = workspace_dir or runner_workspace_dir(runner)
         self.private_chat = getattr(getattr(root_msg, "chat", None), "type", "") == ChatType.PRIVATE
         self.can_use_draft = self.private_chat
         self.draft_id = _make_draft_id()
         self.live_msg = None
         self.raw_text = ""
-        self.files = []
         self.sent_segments = 0
         self.active_display = ""
         self.pending_display = ""
@@ -513,16 +518,16 @@ class _TelegramStreamSession:
         if not chunk:
             return
         self.raw_text += chunk
-        await self._refresh(done=False, send_files=False)
+        await self._refresh(done=False)
 
-    async def finalize(self, full_text=None, send_files=True, file_text=None):
+    async def finalize(self, full_text=None, files=()):
         if full_text is not None:
             self.raw_text = full_text
-        await self._refresh(done=True, send_files=send_files, file_text=file_text)
+        await self._refresh(done=True, files=files)
 
     async def finish_with_notice(self, notice):
         if self.raw_text.strip():
-            await self.finalize(send_files=False)
+            await self.finalize()
             await self._reply_text(notice)
             return
         if self.live_msg is not None:
@@ -533,14 +538,10 @@ class _TelegramStreamSession:
         await self._reply_text(notice)
         self.active_display = ""
 
-    async def _refresh(self, done, send_files, file_text=None):
+    async def _refresh(self, done, files=()):
         cleaned = clean_reply(self.raw_text) if self.raw_text.strip() else ""
-        self.files = _files_from_text(
-            clean_reply(file_text) if isinstance(file_text, str) else cleaned,
-            self.workspace_dir,
-        )
         body = _render_file_markers(cleaned)
-        if done and not body and self.files:
+        if done and not body and files:
             body = "已生成附件"
         segments = _visible_segments(body)
         finalized_target = len(segments) if done else max(len(segments) - 1, 0)
@@ -548,8 +549,8 @@ class _TelegramStreamSession:
             await self._finalize_segment(segments[self.sent_segments])
             self.sent_segments += 1
         if done:
-            if send_files:
-                await self._send_files()
+            if files:
+                await _send_files(self.root_msg, files)
             return
         active_text = segments[-1] if segments else _DRAFT_HINT
         await self._stream_active(active_text)
@@ -585,8 +586,6 @@ class _TelegramStreamSession:
         if self.can_use_draft:
             self.draft_id = _make_draft_id()
 
-    async def _send_files(self):
-        await _send_files(self.root_msg, self.files)
 
     async def _send_draft(self, text):
         try:
@@ -727,8 +726,8 @@ class _TelegramStreamSession:
 
 # —— 任务结果消费 ——
 
-async def _stream(dq, msg):
-    stream = _TelegramStreamSession(msg, runner_workspace_dir(runner))
+async def _stream(dq, msg, session: ChannelSession):
+    stream = _TelegramStreamSession(msg)
     await stream.prime()
     try:
         while True:
@@ -743,16 +742,16 @@ async def _stream(dq, msg):
             if status == "completed":
                 # 空摘要（回答里没有 <summary>）不能当成「没有内容」，
                 # 否则终端消息永远停在流式过程中的草稿
-                await stream.finalize(
-                    terminal_reply_text(terminal)
-                    or terminal_output_text(terminal),
-                    file_text=terminal_output_text(terminal),
-                )
+                raw = terminal_output_text(terminal)
+                with output_files(raw, session, terminal.get("files", ())) as attachments:
+                    await stream.finalize(terminal_reply_text(terminal) or raw, files=attachments)
+                if notice := terminal_attachment_notice(terminal):
+                    await stream._reply_text(notice)
             elif status == "waiting":
                 event = _extract_ask_user_event(terminal)
                 if event:
                     await stream.finish_with_notice("⏸️ 请从下方选项中选择")
-                    await _send_ask_user_menu(msg, event)
+                    await _send_ask_user_menu(msg, event, session)
                 else:
                     await stream.finish_with_notice(terminal_notice(terminal))
             else:
@@ -785,10 +784,14 @@ def _normalized_command(text):
     return head + (f" {parts[1].strip()}" if len(parts) > 1 and parts[1].strip() else "")
 
 
-def _cancel_stream_task(ctx):
-    task = ctx.user_data.pop("stream_task", None)
-    if task and not task.done():
-        task.cancel()
+def _submit(ctx, message, session: ChannelSession, text, *, images=None):
+    options = {"images": images} if images else {}
+    dq = session.put_task(
+        text, source="telegram", prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,), **options,
+    )
+    # PTB owns task lifetime. Only the runtime can authorize and stop a request;
+    # user_data is shared by the actor's private chat and all their groups.
+    ctx.application.create_task(_stream(dq, message, session))
 
 
 async def _sync_commands(application):
@@ -806,77 +809,18 @@ async def _reply_command_text(message, text):
             await message.reply_text(segment)
 
 
-def _review_command_body(cmd):
-    cmd = (cmd or "").strip()
-    if cmd == "/review":
-        return ""
-    if cmd.startswith("/review "):
-        return cmd[len("/review"):].strip()
-    return ""
-
-
-async def _handle_review_command(update, ctx, cmd):
-    if not channel_is_linked("telegram"):
-        return
-    if _group_blocked(update):
-        return
-    dq = Q.Queue()
-    prompt = handle_review_command(za, _review_command_body(cmd), dq)
-    if not prompt:
-        try:
-            item = dq.get_nowait()
-            if item.get("type") == "terminal" and item.get("status") == "completed":
-                return await _reply_command_text(update.message, item.get("text", ""))
-            if item.get("type") == "terminal":
-                return await _reply_command_text(update.message, terminal_notice(item))
-            return await _reply_command_text(update.message, "(review 无输出)")
-        except Q.Empty:
-            return await _reply_command_text(update.message, "(review 无输出)")
-    _cancel_stream_task(ctx)
-    task_dq = runner.put_task(
-        prompt,
-        source="telegram",
-        prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-    )
-    task = asyncio.create_task(_stream(task_dq, update.message))
-    ctx.user_data["stream_task"] = task
-
-
 async def handle_msg(update, ctx):
-    if not channel_is_linked("telegram"):
-        return
-    uid = update.effective_user.id
-    if _unauthorized(uid):
-        return await update.message.reply_text("no")
-    if _group_blocked(update):
-        return
-    dq = runner.put_task(
-        update.message.text,
-        source="telegram",
-        prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-    )
-    task = asyncio.create_task(_stream(dq, update.message))
-    ctx.user_data["stream_task"] = task
+    session = await _bind_update(update)
+    if session is not None:
+        _submit(ctx, update.message, session, update.message.text)
 
 
 async def handle_ask_callback(update, ctx):
-    if not channel_is_linked("telegram"):
+    bound = await _bound_menu(update, _ask_menu_store, _ASK_CALLBACK_PREFIX)
+    if bound is None:
         return
+    session, menu_id, event, action = bound
     query = update.callback_query
-    if query is None:
-        return
-    uid = update.effective_user.id if update.effective_user else None
-    if _unauthorized(uid):
-        return await query.answer("no", show_alert=True)
-    if _group_blocked(update):
-        return await query.answer("no", show_alert=True)
-    menu_id, action = _parse_ask_callback_data(query.data)
-    if not menu_id:
-        return await query.answer("菜单无效")
-    event = _normalize_ask_menu_event(_ask_menu_store.get(menu_id))
-    if event is None:
-        await query.answer("菜单已过期")
-        return await _clear_ask_reply_markup(query)
     candidates = event["candidates"]
     if event.get("multi") and action.startswith(f"{_ASK_TOGGLE_ACTION}:"):
         try:
@@ -885,224 +829,128 @@ async def handle_ask_callback(update, ctx):
                 raise ValueError
         except ValueError:
             return await query.answer("菜单无效")
-        stored = _ask_menu_store.get(menu_id)
-        if not isinstance(stored, dict):
-            return await query.answer("菜单已过期")
-        selected = set(stored.get("selected", []))
+        selected = set(event["selected"])
         if selected_idx in selected:
             selected.remove(selected_idx)
         else:
             selected.add(selected_idx)
-        stored["selected"] = sorted(selected)
+        event["selected"] = sorted(selected)
         await query.answer()
         return await query.edit_message_reply_markup(
             reply_markup=_build_ask_user_markup(
-                menu_id, candidates, multi=True, selected_indexes=stored["selected"],
+                menu_id, candidates, multi=True, selected_indexes=event["selected"],
             )
         )
-    if event.get("multi") and action == _ASK_MULTI_DONE_ACTION:
-        selected_indexes = event.get("selected") or []
+    if action == _ASK_CANCEL_ACTION:
+        _ask_menu_store.pop(_menu_owner(session))
+        await query.answer()
+        await _edit_ask_user_result(query, event, cancelled=True)
+        return await query.message.reply_text(_ASK_CANCEL_PROMPT.format(wait_id=event["wait_id"]))
+    if event["multi"]:
+        if action != _ASK_MULTI_DONE_ACTION:
+            return await query.answer("菜单无效")
+        selected_indexes = event["selected"]
         if not selected_indexes:
             return await query.answer(_ASK_MULTI_EMPTY_HINT, show_alert=True)
         selected = "; ".join(candidates[idx] for idx in selected_indexes)
-        _ask_menu_store.pop(menu_id, None)
-        await query.answer()
-        await _edit_ask_user_result(query, event, selected=selected)
-        if query.message is None:
-            return
-        dq = runner.put_task(
-            selected,
-            source="telegram",
-            prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-        )
-        task = asyncio.create_task(_stream(dq, query.message))
-        ctx.user_data["stream_task"] = task
-        return
-    if action == _ASK_CANCEL_ACTION:
-        _ask_menu_store.pop(menu_id, None)
-        await query.answer()
-        await _edit_ask_user_result(query, event, cancelled=True)
-        if query.message is not None:
-            await query.message.reply_text(_ASK_CANCEL_PROMPT)
-        return
-    try:
+    else:
+        if not action.isdecimal() or int(action) >= len(candidates):
+            return await query.answer("菜单无效")
         selected = candidates[int(action)]
-    except (ValueError, IndexError):
-        return await query.answer("菜单无效")
-    _ask_menu_store.pop(menu_id, None)
+    _ask_menu_store.pop(_menu_owner(session))
     await query.answer()
     await _edit_ask_user_result(query, event, selected=selected)
-    if query.message is None:
-        return
-    dq = runner.put_task(
-        selected,
-        source="telegram",
-        prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-    )
-    task = asyncio.create_task(_stream(dq, query.message))
-    ctx.user_data["stream_task"] = task
+    _submit(ctx, query.message, session, f"/reply {event['wait_id']} {selected}")
 
 
-async def _send_llm_menu(message):
-    llms = runner.list_llms()
+async def _send_llm_menu(message, session: ChannelSession):
+    llms = session.list_llms()
     if not llms:
         return await message.reply_text("没有可用模型。")
     menu_id = uuid.uuid4().hex[:16]
-    _llm_menu_store[menu_id] = [idx for idx, _, _ in llms]
-    lines = [f"{'→' if cur else '  '} [{idx}] {name}" for idx, name, cur in llms]
+    owner = _menu_owner(session)
+    _llm_menu_store[owner] = {
+        "menu_id": menu_id,
+        "indexes": {idx for idx, _, _ in llms},
+    }
     try:
         await message.reply_text(
             _LLM_MENU_PROMPT,
             reply_markup=_build_llm_markup(menu_id, llms),
         )
     except Exception as exc:
-        _llm_menu_store.pop(menu_id, None)
+        if _llm_menu_store.get(owner, {}).get("menu_id") == menu_id:
+            _llm_menu_store.pop(owner)
         print(f"[TG llm menu error] {type(exc).__name__}: {exc}", flush=True)
+        lines = [f"{'→' if cur else '  '} [{idx}] {name}" for idx, name, cur in llms]
         await message.reply_text("LLMs:\n" + "\n".join(lines))
 
 
 async def handle_llm_callback(update, ctx):
-    if not channel_is_linked("telegram"):
+    bound = await _bound_menu(update, _llm_menu_store, _LLM_CALLBACK_PREFIX)
+    if bound is None:
         return
+    session, _, menu, action = bound
     query = update.callback_query
-    if query is None:
-        return
-    uid = update.effective_user.id if update.effective_user else None
-    if _unauthorized(uid):
-        return await query.answer("no", show_alert=True)
-    if _group_blocked(update):
-        return await query.answer("no", show_alert=True)
-    menu_id, action = _parse_menu_callback_data(query.data, _LLM_CALLBACK_PREFIX)
-    if not menu_id:
-        return await query.answer("菜单无效")
-    valid_indexes = _llm_menu_store.get(menu_id)
-    if valid_indexes is None:
-        await query.answer("菜单已过期")
-        return await _clear_ask_reply_markup(query)
     try:
         selected_idx = int(action)
     except (TypeError, ValueError):
         return await query.answer("菜单无效")
-    if selected_idx not in valid_indexes:
+    if selected_idx not in menu["indexes"]:
         return await query.answer("菜单已过期", show_alert=True)
     try:
-        runner.next_llm(selected_idx)
-        selected_name = runner.get_llm_name()
+        result = session.command(f"/llm {selected_idx}")
+        if session.llm_no != selected_idx:
+            return await query.answer(result, show_alert=True)
     except Exception as exc:
         return await query.answer(f"切换失败: {exc}", show_alert=True)
-    _llm_menu_store.pop(menu_id, None)
-    await query.answer(f"已切换到 [{selected_idx}] {selected_name}")
-    await query.edit_message_text(f"✅ 已切换到 [{selected_idx}] {selected_name}")
-
-
-async def cmd_abort(update, ctx):
-    if not channel_is_linked("telegram"):
-        return
-    _cancel_stream_task(ctx)
-    runner.abort()
-    await update.message.reply_text("⏹️ 正在停止...")
-
-
-async def cmd_llm(update, ctx):
-    if not channel_is_linked("telegram"):
-        return
-    args = (update.message.text or "").split()
-    if len(args) > 1:
-        try:
-            n = int(args[1])
-            runner.next_llm(n)
-            await update.message.reply_text(f"✅ 已切换到 [{runner.llm_no}] {runner.get_llm_name()}")
-        except (ValueError, IndexError):
-            await update.message.reply_text(f"用法: /llm <0-{len(runner.list_llms()) - 1}>")
-    else:
-        await _send_llm_menu(update.message)
+    _llm_menu_store.pop(_menu_owner(session))
+    await query.answer(result)
+    await query.edit_message_text(result)
 
 
 async def handle_photo(update, ctx):
-    if not channel_is_linked("telegram"):
+    session = await _bind_update(update)
+    if session is None:
         return
-    uid = update.effective_user.id
-    if _unauthorized(uid):
-        return await update.message.reply_text("no")
-    if _group_blocked(update):
-        return
-    if update.message.photo:
-        photo = update.message.photo[-1]
-        file = await photo.get_file()
-        fpath = f"tg_{photo.file_unique_id}.jpg"
-        kind = "图片"
-    elif update.message.document:
-        doc = update.message.document
-        file = await doc.get_file()
-        ext = os.path.splitext(doc.file_name or "")[1] or ""
-        fpath = f"tg_{doc.file_unique_id}{ext}"
+    message = update.message
+    if message.photo:
+        media = message.photo[-1]
+        suffix, kind = ".jpg", "图片"
+    elif message.document:
+        media = message.document
+        suffix = os.path.splitext(media.file_name or "")[1]
+        if not re.fullmatch(r"\.[a-zA-Z0-9]+", suffix):
+            suffix = ""
         kind = "文件"
     else:
         return
-    await file.download_to_drive(os.path.join(_TEMP_DIR, fpath))
-    caption = update.message.caption
-    prompt = (
-        f"[TIPS] 收到{kind}temp/{fpath}\n{caption}"
-        if caption
-        else f"[TIPS] 收到{kind}temp/{fpath}, 请等待下一步指令"
-    )
-    dq = runner.put_task(
-        prompt,
-        source="telegram",
-        prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-    )
-    task = asyncio.create_task(_stream(dq, update.message))
-    ctx.user_data["stream_task"] = task
+    # Never let Telegram filenames or file IDs select a path outside this event.
+    path = os.path.join(session.media_dir, f"tg_{uuid.uuid4().hex}{suffix}")
+    file = await media.get_file()
+    await file.download_to_drive(path)
+    prompt = f"[TIPS] 收到{kind}{path}"
+    prompt += f"\n{message.caption}" if message.caption else ", 请等待下一步指令"
+    _submit(ctx, message, session, prompt, images=[path] if message.photo else None)
 
 
 async def handle_command(update, ctx):
-    if not channel_is_linked("telegram"):
-        return
-    uid = update.effective_user.id
-    if _unauthorized(uid):
-        return await update.message.reply_text("no")
-    if _group_blocked(update):
+    session = await _bind_update(update)
+    if session is None:
         return
     cmd = _normalized_command(update.message.text)
     op = cmd.split()[0] if cmd else ""
     if op == "/help":
         return await update.message.reply_text(HELP_TEXT)
-    if op == "/status":
-        llm = runner.get_llm_name() if runner.llmclient else "未配置"
-        return await update.message.reply_text(
-            f"状态: {'🔴 运行中' if runner.is_running else '🟢 空闲'}\nLLM: [{runner.llm_no}] {llm}"
-        )
-    if op == "/stop":
-        return await cmd_abort(update, ctx)
-    if op == "/llm":
-        return await cmd_llm(update, ctx)
+    if op in {"/review", "/reply"}:
+        return _submit(ctx, update.message, session, cmd)
+    if cmd == "/llm":
+        return await _send_llm_menu(update.message, session)
+    answer = await asyncio.to_thread(session.command, cmd)
     if op == "/btw":
-        answer = await asyncio.to_thread(handle_btw_frontend_command, runner, cmd)
         return await _reply_command_text(update.message, answer)
-    if op == "/review":
-        return await _handle_review_command(update, ctx, cmd)
-    if op == "/new":
-        _cancel_stream_task(ctx)
-        return await update.message.reply_text(reset_conversation(runner))
-    if op == "/restore":
-        _cancel_stream_task(ctx)
-        try:
-            restored_info, err = format_restore()
-            if err:
-                return await update.message.reply_text(err)
-            restored, fname, count = restored_info
-            runner.abort()
-            runner.history.extend(restored)
-            return await update.message.reply_text(
-                f"✅ 已恢复 {count} 轮对话\n来源: {fname}\n(仅恢复上下文, 请输入新问题继续)"
-            )
-        except Exception as e:
-            return await update.message.reply_text(f"❌ 恢复失败: {e}")
-    if op == "/continue":
-        if cmd != "/continue":
-            _cancel_stream_task(ctx)
-        return await update.message.reply_text(handle_frontend_command(runner, cmd))
-    return await update.message.reply_text(HELP_TEXT)
+    for segment in split_text(answer, MessageLimit.MAX_TEXT_LENGTH):
+        await update.message.reply_text(segment)
 
 
 # —— 主入口 ——
@@ -1110,13 +958,12 @@ async def handle_command(update, ctx):
 if __name__ == "__main__":
     _LOCK_SOCK = ensure_single_instance(19527, "Telegram")
     require_runtime(
-        runner,
+        router,
         "Telegram",
         tg_bot_token=_KEYS.get("tg_bot_token"),
         tg_allowed_users=ALLOWED,
     )
     redirect_log("tgapp.log", "Telegram", ALLOWED)
-    # AgentRunner 在首次 put_task() 时自动启动后台 worker
 
     proxy = _KEYS.get("proxy")
     if proxy:

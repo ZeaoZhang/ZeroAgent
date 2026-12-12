@@ -19,6 +19,10 @@ ZeroAgent 是一个基于 `litellm` 的可复用自主 Agent 框架，采用 gen
 
 ## 安装
 
+macOS / Linux 运行 `python scripts/install.py` 安装独立环境（Python 3.11–3.13、Bash、GNU gettext）。依次运行 `~/.local/bin/zero-agent onboard`、`~/.local/bin/zero-agent doctor` 和 `~/.local/bin/zero-agent start --open`。默认使用 `~/.zeroagent/config.yaml`。详见 [快速开始](docs/quickstart.md)。
+
+开发者也可以安装源码：
+
 ```bash
 git clone git@github.com:zhangzeao/ZeroAgent.git
 cd ZeroAgent
@@ -104,11 +108,77 @@ zero-agent -i '用本周素材生成 A 项目周报草稿' \
 
 `complete_task` 必须引用生成了目标文件新内容的成功工具记录。运行时检查文件仍然可读、非空且内容摘要符合记录。Markdown、纯文本和 CSV 还须包含有效的 UTF-8 非空白文本，JSON 必须能解析。验证过的路径通过 `terminal.certificate.verified_artifacts` 返回。会话等待和重启保留同一份契约及证据。
 
+### 本机管理与任务中心
+
+Web2 顶部「任务中心」可查询运行记录、核对不确定的投递、查看与撤销记忆更改、预览整理、启停技能、查看 MCP 配置和本机诊断。打开面板不会主动连接外部 MCP 服务。
+
+```bash
+zero-agent doctor --json               # 只读诊断；错误时返回非零
+zero-agent start --port 14168 --open   # 打开带授权的本地页面，勿分享链接
+zero-agent status
+zero-agent logs -n 30
+zero-agent restart
+zero-agent stop
+zero-agent backup create ./data.zip
+zero-agent restore ./data.zip          # 默认仅预览，确认后加 --apply
+zero-agent update                      # 查看托管安装版本
+zero-agent update --version X.Y.Z --dry-run
+zero-agent update --rollback X.Y.Z --dry-run
+```
+
+备份和恢复前请停止服务、渠道和调度器。ZIP 未加密，可能含私人对话和记忆，默认不含配置密钥。只恢复可信来源；`--include-secrets` 需明确选择。恢复预览列出数据位置，保留现有审批设置，并检查保留的调度任务与备份账本是否冲突。跨目录恢复时，默认工作区中的会话会随工作区迁移，使用自定义工作目录的会话会提示核对路径。`update` 仅管理独立安装环境，去掉 `--dry-run` 才执行切换。版本回滚不代替数据恢复。
+
+若托管安装的旧启动器未随升级更新，可运行 `zero-agent update --repair-launcher --dry-run` 预览，然后去掉 `--dry-run` 执行。命令只替换可识别的旧版托管启动器。
+
+### 技能和 MCP
+
+```bash
+zero-agent skills package ./report ./report.zip
+zero-agent skills install ./report.zip
+zero-agent skills list --json
+zero-agent skills disable report
+zero-agent skills enable report
+zero-agent skills update report ./report
+zero-agent skills remove report
+zero-agent mcp list
+zero-agent mcp check docs
+```
+
+技能目录包含 `SKILL.md`；可在 YAML 头声明 `version: "1.0.0"` 和 `requires_zeroagent: ">=0.2.0,<1.0"`。Python 插件可用同样的字段：单文件 `demo.py` 对应 `demo.plugin.json`，目录插件使用目录内的 `plugin.json`。请只安装信任的内容。
+
+在扩展目录的 `mcp.json` 中配置本地 `command` 或远程 `url`。下例仅向模型开放 `lookup`，地址和工具名应替换为已授权服务的实际值：
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "url": "https://tools.example.org/mcp",
+      "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"},
+      "enabledTools": ["lookup"],
+      "toolPolicies": {"lookup": {"effects": ["read"]}},
+      "timeout": 15
+    }
+  }
+}
+```
+
+也可以用 `oauth` 对象替换 `headers`，提供 `clientId`、`authorizationEndpoint`、`tokenEndpoint` 和空格分隔的 `scope`。使用 `zero-agent mcp login docs` 授权，`zero-agent mcp logout docs` 清除本地授权。`check` 会连接远程服务；对 stdio 仅检查可执行文件，不启动子进程。详见 [扩展说明](docs/extension-design.md)。
+
 ### 跨周偏好与后台任务
 
 在桌面「用户画像」里，选择「项目 + 任务类型」，填入项目 `A`、任务类型 `weekly_report`、规则 `weekly_report.group_by` 和值 `risk`。同一个键可以设置全局默认值。撤回项目例外后，下一次任务使用匹配的默认值；助手也可以用 `memory_profile(action="withdraw", scope="project_task", keep=["weekly_report.delivery"])` 一次撤回该例外中的整组规则，只保留明确要继续生效的规则。旧版 `user_profile.md` 继续作为自由文本备注，规则及修订号位于 `memory_dir/preferences.db`。两个窗口同时修改同一条记录时，后保存的窗口会收到冲突提示。
 
 定时任务 JSON 可指定 `project_id` 与 `task_kind`。`/scheduler` 显示待答项。用 `/scheduler reply <wait_id> <答复>` 回答指定问题，或用 `/scheduler reply <run_id> <答复>` 回答该次运行当前的问题。重启后继续使用相同标识。详见 [Reflect 使用指南](docs/reflect.md)。
+
+```bash
+zero-agent memory history --limit 10
+zero-agent memory organize --dry-run
+zero-agent memory organize --apply
+zero-agent memory undo CHANGE_ID
+zero-agent improve --offline --json
+```
+
+撤销会检查当前版本；发生冲突时不会覆盖后来的编辑。整理只处理可安全辨认的重复项，不依靠模型猜测事实。离线评测不调用付费模型，也不能替代候选发布所需的独立回放验证。
 
 使用真实模型回放合成周报，在独立目录保存交付物和对照报告：
 
@@ -271,6 +341,14 @@ The Web UI and Tauri desktop app use the same static frontend under
 - “运行”控制对应渠道进程的启动与停止；未配置必要凭据的渠道不能启动。
 - “连接 App”仅控制本地是否把新的入站消息交给 ZeroAgent；关闭时保留渠道进程，但不会处理新消息，已有任务不会被取消。
 - 连接状态保存到 `temp/channel_settings.json`（可用 `ZA_CHANNEL_SETTINGS_PATH` 覆盖）；缺失或损坏的状态文件默认保持连接，兼容已有安装。
+
+渠道会话：
+
+- 私聊按平台、机器人账号和对话区分；群聊按群共享，Telegram 论坛话题分别保存。没有稳定机器人标识时，设置 `ZA_<渠道大写名>_ACCOUNT_ID`，例如 `ZA_WECHAT_ACCOUNT_ID`。更换机器人时请更换别名，勿填令牌。
+- 群内仅任务发起人或指定管理员能停止任务。用 `ZA_<渠道大写名>_ADMINS` 指定管理员 ID（逗号分隔，仍需在准入名单中）；仅管理员能切换群模型、重置或恢复群会话。`/stop` 只停止当前执行；`/cancel` 取消本人的待答或撤回本人排队的请求。
+- `/status` 查看待答编号；发起人使用 `/reply <wait_id> <答复>` 恢复，普通消息不会作为审批。重启后未确认执行结果的任务不会自动重跑，先核对结果再决定是否重发。
+- `/new` 归档空闲会话并开启新对话；`/restore` 恢复本对话最近的历史，`/continue` 列出可选历史，`/continue <id>` 恢复指定历史。只恢复对话和模型，不复用旧按钮、文件或未完成任务。旧版未标明归属的进程日志不对机器人开放。
+- 渠道使用独立工作区，不再共享本机画像、文件、浏览器、任意代码执行和外部插件。私聊可读写本会话文件，群聊只读。桌面与 CLI 的工具配置不受影响。
 
 ## 打包桌面 App
 

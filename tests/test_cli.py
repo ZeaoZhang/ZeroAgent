@@ -149,6 +149,11 @@ def test_parser_defaults_nobg_false() -> None:
 def test_run_func_mode_writes_out_file(tmp_path, monkeypatch) -> None:
     """_run_func_mode with a fake agent writes <stem>.out.txt ending [ROUND END]."""
     from zero_agent.runners.cli import _run_func_mode
+    from zero_agent.utils.subagent_registry import REGISTRY_ENV, SESSION_ID_ENV, read_subagent_events
+
+    registry = str(tmp_path / "session.jsonl")
+    monkeypatch.setenv(REGISTRY_ENV, registry)
+    monkeypatch.setenv(SESSION_ID_ENV, "desktop-test")
 
     prompt_file = tmp_path / "my_prompt.txt"
     prompt_file.write_text("Hello, agent!", encoding="utf-8")
@@ -178,6 +183,11 @@ def test_run_func_mode_writes_out_file(tmp_path, monkeypatch) -> None:
     content = out_path.read_text(encoding="utf-8")
     assert content.endswith("[ROUND END]\n")
     assert "chunk1 chunk2" in content
+    events, _ = read_subagent_events(registry)
+    assert [event["status"] for event in events] == ["running", "completed"]
+    assert events[0]["id"] == events[1]["id"]
+    assert events[0]["output_path"] == str(out_path)
+    assert events[0]["name"] == prompt_file.name
 
 
 def test_run_task_mode_writes_output_txt_and_consumes_reply(tmp_path) -> None:
@@ -391,6 +401,51 @@ def test_run_func_mode_exits_nonzero_for_error_terminals(tmp_path, status) -> No
     output = (tmp_path / "failure.out.txt").read_text(encoding="utf-8")
     assert f"[{status.value}]" in output
     assert "terminal_reason" in output
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "status, exit_code",
+    [(TerminalStatus.WAITING, 0), (TerminalStatus.CANCELLED, 0),
+     (TerminalStatus.BUDGET_EXHAUSTED, 1)],
+)
+def test_func_worker_publishes_typed_terminal_without_changing_exit_code(
+    tmp_path, monkeypatch, status, exit_code, strict,
+):
+    from types import SimpleNamespace
+    from zero_agent.runners.cli import _run_func_mode
+    from zero_agent.utils.subagent_registry import REGISTRY_ENV, SESSION_ID_ENV, STRICT_FUNC_ENV, read_subagent_events
+
+    registry = tmp_path / "workers.jsonl"
+    monkeypatch.setenv(REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(SESSION_ID_ENV, "session")
+    if strict:
+        monkeypatch.setenv(STRICT_FUNC_ENV, "1")
+        exit_code = {
+            TerminalStatus.WAITING: 3,
+            TerminalStatus.CANCELLED: 4,
+            TerminalStatus.BUDGET_EXHAUSTED: 5,
+        }[status]
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("work", encoding="utf-8")
+
+    class Agent:
+        config = SimpleNamespace()
+
+        def run(self, _prompt, **kwargs):
+            yield "partial"
+            return TerminalEvent(status=status, reason="worker_reason")
+
+    if exit_code:
+        with pytest.raises(SystemExit) as exc_info:
+            _run_func_mode(Agent(), str(prompt_file))
+        assert exc_info.value.code == exit_code
+    else:
+        _run_func_mode(Agent(), str(prompt_file))
+    events, _ = read_subagent_events(str(registry))
+    assert [event["status"] for event in events] == ["running", status.value]
+    assert events[-1]["reason"] == "worker_reason"
+    assert events[-1]["terminal"] is True
 
 
 @pytest.mark.parametrize(

@@ -12,15 +12,25 @@ SOP 位于 ``memory/sops/``，优先级高于 skill；本扩展不读取也不�
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+
+from zero_agent.extensions.skill_manager import _DISABLED, _version, compatibility_error
 
 _MAX_DESCRIPTION_CHARS = 160
 _MAX_INDEX_ENTRIES = 60
 _MAX_BODY_CHARS = 20000
 
-# 元信息缓存：键为 SKILL.md 路径，值为 (mtime_ns, size, (名称, 描述, 正文))。
+
+class _Meta(NamedTuple):
+    name: str
+    description: str
+    body: str
+    version: str
+    compatible: bool
+
+
 # 提示词每轮都会重新渲染索引，缓存避免反复读盘；文件变化后签名失效即重读。
-_META_CACHE: Dict[str, Tuple[int, int, Tuple[str, str, str]]] = {}
+_META_CACHE: Dict[str, Tuple[Tuple[int, int, int], _Meta]] = {}
 
 
 def _skills_root(runtime: Any) -> Optional[Path]:
@@ -40,23 +50,36 @@ def iter_skills(root: Optional[Path]) -> Iterator[Tuple[str, Path]]:
     Yields:
         ``(目录名, SKILL.md 路径)``.
     """
-    if root is None or not root.is_dir():
-        return
-    for entry in sorted(root.iterdir(), key=lambda item: item.name):
-        if entry.name.startswith(("_", ".")):
-            continue
-        if not entry.is_dir():
-            continue
+    for name, path, meta, enabled in scan_skills(root):
+        if enabled and meta.compatible:
+            yield name, path
+
+
+def _skill_entries(root: Optional[Path]) -> Iterator[Path]:
+    if root is not None and root.is_dir():
+        for entry in root.iterdir():
+            if not entry.name.startswith(("_", ".")):
+                yield entry
+
+
+def scan_skills(root: Optional[Path]) -> Iterator[Tuple[str, Path, _Meta, bool]]:
+    """One shared scan for inventory, prompt rendering and on-demand reads."""
+    for entry in sorted(_skill_entries(root), key=lambda item: item.name):
         skill_md = entry / "SKILL.md"
-        if skill_md.is_file():
-            yield entry.name, skill_md
+        try:
+            if entry.is_dir() and skill_md.is_file():
+                meta = _read_meta_cached(entry.name, skill_md)
+                yield entry.name, skill_md, meta, not (entry / _DISABLED).exists()
+        except (OSError, ValueError):
+            continue
 
 
-def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
+def split_frontmatter(text: str, *, strict: bool = False) -> Tuple[Dict[str, Any], str]:
     """拆分 YAML frontmatter 与正文.
 
     Args:
         text: SKILL.md 全文.
+        strict: 安装包必须有合法的元数据；旧版纯文本仍可加载.
 
     Returns:
         ``(元数据字典, 正文)``；没有 frontmatter 时元数据为空.
@@ -65,21 +88,33 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
         return {}, text
     end = text.find("\n---", 3)
     if end == -1:
+        if strict:
+            raise ValueError("unterminated skill frontmatter")
         return {}, text
     header = text[3:end]
     body = text[end + 4 :]
     try:
         import yaml
 
-        data = yaml.safe_load(header) or {}
-    except Exception:  # noqa: BLE001 - frontmatter 损坏时按无元数据处理
+        if strict and any(isinstance(event, yaml.events.AliasEvent)
+                          for event in yaml.parse(header, Loader=yaml.SafeLoader)):
+            raise ValueError("skill frontmatter cannot reference YAML aliases")
+
+        data = yaml.safe_load(header)
+        if data is None:
+            data = {}
+    except (yaml.YAMLError, ValueError, RecursionError, OverflowError):
+        if strict:
+            raise ValueError("invalid skill frontmatter") from None
         return {}, text
     if not isinstance(data, dict):
+        if strict:
+            raise ValueError("skill frontmatter must be a mapping")
         return {}, text
     return data, body
 
 
-def _read_meta(name: str, path: Path) -> Tuple[str, str, str]:
+def _read_meta(name: str, path: Path) -> _Meta:
     """读取一个 skill 的元信息与正文.
 
     Args:
@@ -87,16 +122,25 @@ def _read_meta(name: str, path: Path) -> Tuple[str, str, str]:
         path: SKILL.md 路径.
 
     Returns:
-        ``(技能名, 描述, 正文)``.
+        技能名、描述、正文、版本与兼容性.
     """
-    text = path.read_text(encoding="utf-8", errors="replace")
-    data, body = split_frontmatter(text)
-    skill_name = str(data.get("name") or name).strip() or name
-    description = str(data.get("description") or "").strip()
-    return skill_name, description, body.strip()
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        data, body = split_frontmatter(text, strict="requires_zeroagent" in text)
+    except ValueError:
+        return _Meta(name, "", "", "", False)
+    skill_name = data.get("name")
+    description = data.get("description")
+    compatible = not compatibility_error(data)
+    version = data.get("version", "")
+    return _Meta(
+        (skill_name.strip() if isinstance(skill_name, str) else "") or name,
+        description.strip() if isinstance(description, str) else "",
+        body.strip(), _version(version), compatible,
+    )
 
 
-def _read_meta_cached(name: str, path: Path) -> Tuple[str, str, str]:
+def _read_meta_cached(name: str, path: Path) -> _Meta:
     """按文件签名缓存读取 skill 元信息与正文.
 
     Args:
@@ -104,7 +148,7 @@ def _read_meta_cached(name: str, path: Path) -> Tuple[str, str, str]:
         path: SKILL.md 路径.
 
     Returns:
-        ``(技能名, 描述, 正文)``.
+        技能名、描述、正文、版本与兼容性.
     """
     try:
         stat = path.stat()
@@ -112,14 +156,11 @@ def _read_meta_cached(name: str, path: Path) -> Tuple[str, str, str]:
         return _read_meta(name, path)
     key = str(path)
     cached = _META_CACHE.get(key)
-    if (
-        cached is not None
-        and cached[0] == stat.st_mtime_ns
-        and cached[1] == stat.st_size
-    ):
-        return cached[2]
+    signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
     meta = _read_meta(name, path)
-    _META_CACHE[key] = (stat.st_mtime_ns, stat.st_size, meta)
+    _META_CACHE[key] = (signature, meta)
     return meta
 
 
@@ -168,9 +209,9 @@ def setup(ctx: Any) -> None:
             return "缺少参数 name。"
         if root is None:
             return "未配置 skill 目录。"
-        for dir_name, skill_md in iter_skills(root):
-            skill_name, _description, body = _read_meta_cached(dir_name, skill_md)
-            if requested in (skill_name, dir_name):
+        for dir_name, _, meta, enabled in scan_skills(root):
+            if enabled and meta.compatible and requested in (meta.name, dir_name):
+                skill_name, body = meta.name, meta.body
                 if len(body) > _MAX_BODY_CHARS:
                     body = body[:_MAX_BODY_CHARS] + "\n\n…（已截断）"
                 return f"# Skill: {skill_name}\n\n{body}"
@@ -193,11 +234,10 @@ def _render_index(root: Optional[Path]) -> str:
     if root is None or not root.is_dir():
         return ""
     entries: List[str] = []
-    for dir_name, skill_md in iter_skills(root):
-        try:
-            skill_name, description, _body = _read_meta_cached(dir_name, skill_md)
-        except Exception:  # noqa: BLE001 - 单个条目失败不影响索引
+    for _, _, meta, enabled in scan_skills(root):
+        if not enabled or not meta.compatible:
             continue
+        skill_name, description = meta.name, meta.description
         if len(description) > _MAX_DESCRIPTION_CHARS:
             description = description[:_MAX_DESCRIPTION_CHARS].rstrip() + "…"
         entries.append(f"  {skill_name} — {description}" if description else f"  {skill_name}")

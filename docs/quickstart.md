@@ -2,10 +2,25 @@
 
 5 分钟快速上手 ZeroAgent。
 
-## 安装
+## 本机安装（macOS / Linux）
+
+使用 Python 3.11–3.13。源码安装需要 Bash 和 GNU gettext 的 `msgfmt`。从仓库根目录运行：
 
 ```bash
-pip install -e .
+python scripts/install.py --dry-run
+python scripts/install.py
+~/.local/bin/zero-agent onboard
+~/.local/bin/zero-agent doctor
+~/.local/bin/zero-agent start --open
+```
+
+安装器隔离 Python 环境，不修改 shell 启动脚本。若已取得可信、包含编译语言包的 wheel，可传 `--wheel /path/to/zero_agent-X.Y.Z-py3-none-any.whl`。将 `~/.local/bin` 加入 PATH 后可直接使用 `zero-agent`。托管安装默认使用 `~/.zeroagent/config.yaml`；`ZA_CONFIG_PATH` 可指定其他配置。
+
+## 源码开发（与本机安装二选一）
+
+```bash
+./scripts/compile_prompt_catalogs.sh
+pip install -e ".[ui]"
 ```
 
 ## 配置
@@ -13,7 +28,7 @@ pip install -e .
 运行交互式配置向导：
 
 ```bash
-zero-agent-configure
+zero-agent onboard
 ```
 
 或直接使用环境变量：
@@ -54,6 +69,7 @@ zero-agent
 
 ```bash
 zero-agent -i "列出当前目录下的文件"
+```
 
 ### 函数模式 (单次子 agent 任务)
 

@@ -20,6 +20,7 @@ from zero_agent.core.types import TerminalStatus
 from zero_agent.memory.compress_session import batch_process
 from zero_agent.core.config import load_default_config
 from zero_agent.reflect import scheduler_state as _state
+from zero_agent.reflect import run_registry
 
 # 端口锁：防止重复启动，bind失败时runner会直接崩溃退出
 # reload时mod.__dict__保留_lock，跳过重复绑定
@@ -34,6 +35,10 @@ except NameError:
 try: _PROCESS_TOKEN
 except NameError:
     _PROCESS_TOKEN = f"{os.getpid()}:{_time.time_ns()}:{os.urandom(4).hex()}"
+
+try: _pending_claim
+except NameError:
+    _pending_claim = None
 
 INTERVAL = 120
 ONCE = False
@@ -50,7 +55,8 @@ STATE = os.path.join(TASKS, '.state.json')
 # 旧版本把账本写成 state.json，会被 check() 当成任务定义解析；迁移后删除
 _LEGACY_STATE = os.path.join(TASKS, 'state.json')
 _active_task_id = None
-_active_run_id = None
+_active_run = None
+_active_started_monotonic = None
 
 os.makedirs(DONE, exist_ok=True)
 
@@ -288,9 +294,10 @@ def _recover_running_entry(tid: str, entry: dict, task: dict, now_ts: float) -> 
     if entry.get("last_status") != "running":
         return False
     token = str(entry.get("owner_token") or "")
-    if token and token == _PROCESS_TOKEN:
-        return False
-    if token:
+    if token == _PROCESS_TOKEN:
+        # check() has neither an executing run nor a claim awaiting a durable save.
+        reason = "scheduler has no active owner for the run"
+    elif token:
         reason = "scheduler restarted while the run was active"
     else:
         # Ledger written before durable ownership existed: keep the historical
@@ -313,16 +320,41 @@ def _recover_running_entry(tid: str, entry: dict, task: dict, now_ts: float) -> 
     return True
 
 
+def _begin_run(run):
+    global _active_task_id, _active_run, _active_started_monotonic
+    _active_task_id = run.task_id
+    _active_run = run
+    _active_started_monotonic = _time.monotonic() if run.budget_seconds is not None else None
+    return run
+
+
+def _commit_run_claim(state, run, reply=None):
+    global _pending_claim
+    # A save can fail after the new ledger is visible. Keep the exact launch
+    # and reply until a later check can confirm the claim is durable.
+    _pending_claim = (run, reply)
+    _save_state(state)
+    _pending_claim = None
+    if reply is not None:
+        _state.clear_reply(run.task_id, TASKS, entry=reply)
+        _logger.info("RESUME %s run=%s reply=%s", run.task_id, run.run_id, run.reply_id)
+    return _begin_run(run)
+
+
 def on_done(result):
     """Persist the terminal state of the run launched by ``check()``."""
 
-    global _active_task_id, _active_run_id
+    global _active_task_id, _active_run, _active_started_monotonic
     tid = _active_task_id
     if not tid:
         return
-    run_id = _active_run_id
-    _active_task_id = None
-    _active_run_id = None
+    run, started = _active_run, _active_started_monotonic
+    _active_task_id = _active_run = _active_started_monotonic = None
+    run_id = run.run_id if run is not None else None
+    elapsed = run.execution_elapsed if run is not None else None
+    if elapsed is None and started is not None:
+        elapsed = _time.monotonic() - started
+    now_ts = _time.time()
     task = _read_task(tid)
     repeat = str(task.get("repeat") or "daily")
     state = _load_state()
@@ -333,8 +365,9 @@ def on_done(result):
         _logger.warning("IGNORE stale terminal for %s run=%s current=%s",
                         tid, run_id, entry.get("run_id"))
         return
-    now_ts = _time.time()
     entry["last_finished_at"] = now_ts
+    if elapsed is not None and entry.get("budget_seconds") is not None:
+        entry["budget_seconds"] = max(0.0, entry["budget_seconds"] - max(0.0, elapsed))
     status = getattr(result, "status", None)
     task = dict(task)
     task["_tid"] = tid
@@ -351,7 +384,11 @@ def on_done(result):
         entry["owner_pid"] = 0
         entry["owner_token"] = ""
         _logger.info("DONE %s", tid)
-        _state.clear_reply(tid, TASKS)
+    elif status in {TerminalStatus.CANCELLED, TerminalStatus.BUDGET_EXHAUSTED}:
+        # A stop or exhausted budget must not silently buy another attempt.
+        entry.update(last_status=status.value, last_error=getattr(result, "reason", ""),
+                     next_retry_at=0.0, attempts=0, waiting={}, wait_id="",
+                     owner_pid=0, owner_token="")
     elif status == TerminalStatus.WAITING:
         # A blocked run is not a failure: never schedule a retry for it and
         # keep the durable run/checkpoint identity so a reply can resume it.
@@ -380,14 +417,14 @@ def on_done(result):
             or "failed"
         )
         _fail_and_schedule_retry(entry, task, repeat, now_ts, reason)
-        _state.clear_reply(tid, TASKS)
+    run_registry.update(state, entry, getattr(result, "certificate", None))
     _save_state(state)
+    run_registry.dispatch(state, TASKS, now_ts)
 
 
 def _resume_waiting_run(state: dict, now_ts: float):
     """Return a resume ScheduledRun for the first waiting task with a reply."""
 
-    global _active_task_id, _active_run_id
     entries = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     waiting_ids = [
         tid for tid, entry in entries.items()
@@ -396,7 +433,7 @@ def _resume_waiting_run(state: dict, now_ts: float):
     waiting_ids.sort(key=lambda tid: float((entries[tid].get("waiting") or {}).get("since") or 0))
     for tid in waiting_ids:
         entry = entries[tid]
-        pending = _state.read_reply(tid, TASKS)
+        pending = _state.read_reply(tid, TASKS, entry=entry)
         if pending is None:
             continue
         reply_id = str(pending.get("id") or "")
@@ -404,32 +441,10 @@ def _resume_waiting_run(state: dict, now_ts: float):
         if not reply_id or reply_id in consumed:
             # Crash between consuming and deleting the inbox file; the reply
             # must never resume a second time.
-            _state.clear_reply(tid, TASKS)
+            _state.clear_reply(tid, TASKS, entry=entry)
             continue
-        pending_run_id = str(pending.get("run_id") or "")
         entry_run_id = str(entry.get("run_id") or "")
-        if pending_run_id and entry_run_id and pending_run_id != entry_run_id:
-            _logger.warning("DISCARD stale reply for %s run=%s current=%s",
-                            tid, pending_run_id, entry_run_id)
-            _state.clear_reply(tid, TASKS)
-            continue
-        pending_wait_id = str(pending.get("wait_id") or "")
         entry_wait_id = str(entry.get("wait_id") or "")
-        if pending_wait_id and entry_wait_id and pending_wait_id != entry_wait_id:
-            _logger.warning("DISCARD stale reply for %s wait=%s current=%s",
-                            tid, pending_wait_id, entry_wait_id)
-            _state.clear_reply(tid, TASKS)
-            continue
-        try:
-            pending_epoch = int(pending.get("waiting_epoch") or 0)
-            entry_epoch = int(entry.get("waiting_epoch") or 0)
-        except (TypeError, ValueError):
-            pending_epoch = entry_epoch = 0
-        if pending_epoch and entry_epoch and pending_epoch != entry_epoch:
-            _logger.warning("DISCARD stale reply for %s epoch=%s current=%s",
-                            tid, pending_epoch, entry_epoch)
-            _state.clear_reply(tid, TASKS)
-            continue
         task = _read_task(tid)
         report_path = str(
             entry.get("report_path")
@@ -438,6 +453,11 @@ def _resume_waiting_run(state: dict, now_ts: float):
         )
         if not os.path.isabs(report_path):
             report_path = os.path.abspath(report_path)
+
+        run_id = entry_run_id or _new_run_id(tid, now_ts)
+        checkpoint_id = str(entry.get("checkpoint_session_id") or _run_checkpoint_session_id(run_id))
+        entry["run_id"] = run_id
+        entry["checkpoint_session_id"] = checkpoint_id
 
         # Consume the reply durably before launching the run: a crash after
         # this point marks the run failed instead of replaying the reply.
@@ -449,21 +469,8 @@ def _resume_waiting_run(state: dict, now_ts: float):
         entry["last_error"] = ""
         entry["owner_pid"] = os.getpid()
         entry["owner_token"] = _PROCESS_TOKEN
-        _save_state(state)
-        _state.clear_reply(tid, TASKS)
-
-        run_id = entry_run_id or _new_run_id(tid, now_ts)
-        checkpoint_id = str(
-            entry.get("checkpoint_session_id")
-            or _run_checkpoint_session_id(run_id)
-        )
-        entry["run_id"] = run_id
-        entry["checkpoint_session_id"] = checkpoint_id
-        _active_task_id = tid
-        _active_run_id = run_id
-        _save_state(state)
-        _logger.info("RESUME %s run=%s reply=%s", tid, run_id, reply_id)
-        return _state.ScheduledRun(
+        run_registry.update(state, entry)
+        run = _state.ScheduledRun(
             str(pending.get("text") or ""),
             kind="resume",
             task_id=tid,
@@ -475,13 +482,19 @@ def _resume_waiting_run(state: dict, now_ts: float):
             expected_artifacts=(report_path,),
             reply_id=reply_id,
             wait_id=entry_wait_id,
+            budget_seconds=entry.get("budget_seconds"),
+            child_registry_path=str(_state.child_registry_path(TASKS, run_id)),
         )
+        return _commit_run_claim(state, run, pending)
     return None
 
 
 def check():
+    global _l4_t, _pending_claim
+    if _active_run is not None:
+        return None
+
     # L4 archive cron (silent, every 12h)
-    global _l4_t, _active_task_id, _active_run_id
     if _time.time() - _l4_t > 43200:
         _l4_t = _time.time()
         try:
@@ -504,27 +517,31 @@ def check():
     now_ts = _time.time()
     os.makedirs(DONE, exist_ok=True)
     state = _load_state()
+    entries = state["tasks"]
+    if _pending_claim is not None:
+        run, reply = _pending_claim
+        entry = entries.get(run.task_id, {})
+        if (entry.get("last_status") == "running" and entry.get("run_id") == run.run_id
+                and entry.get("owner_token") == _PROCESS_TOKEN):
+            return _commit_run_claim(state, run, reply)
+        # A failure before the atomic replacement left the previous state intact.
+        _pending_claim = None
+
     recovered = False
-    entries = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-    for tid, entry in list(entries.items()):
-        if not isinstance(entry, dict):
-            continue
+    for tid, entry in entries.items():
+        if entry.get("last_status") == "running" and entry.get("consumed_replies"):
+            # A crash after consumption may leave its inbox file behind.
+            _state.clear_reply(tid, TASKS, entry=entry)
         if _recover_running_entry(tid, entry, _read_task(tid), now_ts):
+            run_registry.update(state, entry)
             recovered = True
     if recovered:
         _save_state(state)
-
-    # A reply file only means something while its task is blocked; anything
-    # else is a leftover from a crash between consume and delete.
-    for tid, entry in list(entries.items()):
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("last_status") != "waiting" and _state.read_reply(tid, TASKS) is not None:
-            _state.clear_reply(tid, TASKS)
+    run_registry.dispatch(state, TASKS, now_ts)
 
     # Targeted resume first: replies are consumed only for the task named by
     # the user, and only one run may execute at a time.
-    resumed = _resume_waiting_run(state, now_ts)
+    resumed = _resume_waiting_run(state, _time.time())
     if resumed is not None:
         return resumed
 
@@ -553,7 +570,7 @@ def check():
         repeat = task.get('repeat', 'daily')
         cron_expr = task.get('cron', '')
 
-        if repeat == "once" and status in {"success", "gave_up"}:
+        if repeat == "once" and status in {"success", "gave_up", "cancelled", "budget_exhausted"}:
             continue
 
         if float(entry.get("next_retry_at") or 0) > now_ts:
@@ -600,7 +617,7 @@ def check():
         last = _last_run(tid, done_files)
         last_success = (
             float(entry.get("last_finished_at") or 0)
-            if entry.get("last_status") == "success"
+            if status in {"success", "cancelled", "budget_exhausted"}
             else 0.0
         )
         # Report files are human-readable output, not execution state. Only
@@ -612,8 +629,14 @@ def check():
         if last_success and (now_ts - last_success) < cooldown.total_seconds():
             continue
 
+        budget = task.get("budget_seconds")
+        if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 2**31):
+            _logger.error("SKIP %s: budget_seconds must be a positive number within timer limits", tid)
+            continue
+
         # 触发：分配 durable run identity + 独立 checkpoint session id
-        run_id = _new_run_id(tid, now_ts)
+        started_at = _time.time()
+        run_id = _new_run_id(tid, started_at)
         checkpoint_id = _run_checkpoint_session_id(run_id)
         report_path = _report_path(tid, now)
         prompt_text = task.get('prompt', '')
@@ -624,7 +647,7 @@ def check():
         waiting_epoch = int(entry.get("waiting_epoch") or 0)
         entry.clear()
         entry.update({
-            "last_started_at": now_ts,
+            "last_started_at": started_at,
             "last_finished_at": previous_finished,
             "last_status": "running",
             "attempts": attempts,
@@ -632,6 +655,7 @@ def check():
             "run_id": run_id,
             "checkpoint_session_id": checkpoint_id,
             "report_path": report_path,
+            "budget_seconds": budget,
             "project_id": str(task.get("project_id") or ""),
             "task_kind": str(task.get("task_kind") or task.get("kind") or ""),
             "owner_pid": os.getpid(),
@@ -641,10 +665,8 @@ def check():
             "wait_id": "",
             "waiting_epoch": waiting_epoch,
         })
-        _active_task_id = tid
-        _active_run_id = run_id
-        _save_state(state)
-        return _state.ScheduledRun(
+        run_registry.start(state, tid, entry, task)
+        run = _state.ScheduledRun(
             _fresh_prompt(tid, report_path, prompt_text),
             kind="start",
             task_id=tid,
@@ -654,6 +676,9 @@ def check():
             project_id=str(task.get("project_id") or ""),
             task_kind=str(task.get("task_kind") or task.get("kind") or ""),
             expected_artifacts=(report_path,),
+            budget_seconds=budget,
+            child_registry_path=str(_state.child_registry_path(TASKS, run_id)),
         )
+        return _commit_run_claim(state, run)
 
     return None

@@ -11,12 +11,15 @@ import collections
 import difflib
 import itertools
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Callable, Dict, Generator, Optional
 
 from zero_agent.core.config import AgentConfig
 from zero_agent.core.safety import write_denial
 from zero_agent.core.types import StepAction, StepOutcome
+from zero_agent.memory.journal import FILES as MEMORY_FILES
+from zero_agent.memory.manager import MemoryManager
 from zero_agent.tools.registry import ToolRegistry
 from zero_agent.utils.files import expand_file_refs, expand_tool_path, resolve_file_path
 from zero_agent.utils.text import smart_format
@@ -37,6 +40,8 @@ def file_read(
     keyword: Optional[str] = None,
     count: int = 200,
     show_linenos: bool = True,
+    *,
+    opener: Callable[[str, int], int] | None = None,
 ) -> str:
     """读取文件内容，支持行范围、关键词搜索和行号显示.
 
@@ -46,12 +51,16 @@ def file_read(
         keyword: 可选关键词，返回第一个匹配行附近的内容.
         count: 最大返回行数.
         show_linenos: 是否显示行号前缀.
+        opener: Optional scoped file opener. Scoped reads never track or search host directories.
 
     Returns:
         格式化的文件内容字符串，出错时返回以 "Error:" 开头的描述.
     """
+    # open(int) consumes a process descriptor and bypasses the opener entirely.
+    if opener is not None and not isinstance(path, str):
+        return "Error: Expected a file path"
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8", errors="replace", opener=opener) as f:
             stream = ((i, line.rstrip("\r\n")) for i, line in enumerate(f, 1))
             stream = itertools.dropwhile(lambda x: x[0] < start, stream)
 
@@ -68,7 +77,7 @@ def file_read(
                     return (
                         f"Keyword '{keyword}' not found after line {start}. "
                         f"Falling back to content from line {start}:\n\n"
-                        + file_read(path, start, None, count, show_linenos)
+                        + file_read(path, start, None, count, show_linenos, opener=opener)
                     )
             else:
                 res = list(itertools.islice(stream, count))
@@ -96,11 +105,14 @@ def file_read(
             elif partial:
                 result += f"\n\n[FILE PARTIAL: showing {realcnt}/{tl_str} lines; assess need for more]"
 
-            _read_dirs.add(os.path.dirname(os.path.abspath(path)))
+            if opener is None:
+                _read_dirs.add(os.path.dirname(os.path.abspath(path)))
             return result
 
     except FileNotFoundError:
         msg = f"Error: File not found: {path}"
+        if opener is not None:
+            return msg
         try:
             tgt = os.path.basename(path)
             scan = os.path.dirname(os.path.dirname(os.path.abspath(path)))
@@ -149,7 +161,43 @@ def _scan_files(base: str, depth: int = 2):
         pass
 
 
-def file_patch(path: str, old_content: str, new_content: str) -> dict:
+_PATCH_NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
+
+
+def replace_file_patch(full_text: str, old_content: str, new_content: str) -> str:
+    """Replace one exact text block while preserving the file's line endings."""
+    if not old_content:
+        raise ValueError("old_content 为空，请确认 arguments")
+    pattern = "(?:" + _PATCH_NEWLINE.pattern + ")"
+    needle = pattern.join(re.escape(part) for part in _PATCH_NEWLINE.split(old_content))
+    matches = re.finditer(needle, full_text)
+    match = next(matches, None)
+    if match is None:
+        raise ValueError(
+            "未找到匹配的旧文本块，建议：先用 file_read 确认当前内容，"
+            "再分小段进行 patch。若多次失败则询问用户，"
+            "严禁自行使用 overwrite 或代码替换。"
+        )
+    count = 1 + sum(1 for _ in matches)
+    if count > 1:
+        raise ValueError(
+            f"找到 {count} 处匹配，无法确定唯一位置。"
+            "请提供更长、更具体的旧文本块以确保唯一性。"
+            "建议：包含上下文行来增强特征，或分小段逐个修改。"
+        )
+    replacement = new_content
+    if "\n" in replacement or "\r" in replacement:
+        newline = _PATCH_NEWLINE.search(match[0]) or _PATCH_NEWLINE.search(full_text, match.end())
+        if newline is None:
+            newline = _PATCH_NEWLINE.search(full_text)
+        replacement = _PATCH_NEWLINE.sub(newline[0] if newline else "\n", replacement)
+    return full_text[:match.start()] + replacement + full_text[match.end():]
+
+
+def file_patch(
+    path: str, old_content: str, new_content: str, *,
+    memory: MemoryManager | None = None, task_id: str = "",
+) -> dict:
     """在文件中精准替换唯一的文本块.
 
     Args:
@@ -160,36 +208,19 @@ def file_patch(path: str, old_content: str, new_content: str) -> dict:
     Returns:
         {"status": "success"|"error", "msg": str}
     """
-    path = str(Path(path).resolve())
+    def patch(full_text: str | None) -> str:
+        if full_text is None:
+            raise ValueError("文件不存在")
+        return replace_file_patch(full_text, old_content, new_content)
+
     try:
-        if not os.path.exists(path):
-            return {"status": "error", "msg": "文件不存在"}
-        with open(path, "r", encoding="utf-8") as f:
-            full_text = f.read()
-        if not old_content:
-            return {"status": "error", "msg": "old_content 为空，请确认 arguments"}
-        count = full_text.count(old_content)
-        if count == 0:
-            return {
-                "status": "error",
-                "msg": (
-                    "未找到匹配的旧文本块，建议：先用 file_read 确认当前内容，"
-                    "再分小段进行 patch。若多次失败则询问用户，"
-                    "严禁自行使用 overwrite 或代码替换。"
-                ),
-            }
-        if count > 1:
-            return {
-                "status": "error",
-                "msg": (
-                    f"找到 {count} 处匹配，无法确定唯一位置。"
-                    "请提供更长、更具体的旧文本块以确保唯一性。"
-                    "建议：包含上下文行来增强特征，或分小段逐个修改。"
-                ),
-            }
-        updated_text = full_text.replace(old_content, new_content)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(updated_text)
+        if memory is not None:
+            memory.edit_from_tool(Path(path).name, patch, tool="file_patch", task_id=task_id)
+        else:
+            target = Path(path).resolve()
+            original = target.read_bytes().decode("utf-8") if target.exists() else None
+            updated = patch(original)
+            target.write_bytes(updated.encode("utf-8"))
         return {"status": "success", "msg": "文件局部修改成功"}
     except Exception as e:
         return {"status": "error", "msg": str(e)}
@@ -464,6 +495,26 @@ def _record_assistant_write(config: AgentConfig, path: str, tool: str) -> None:
         return
 
 
+def _memory_writer(config: AgentConfig, path: str) -> MemoryManager | None:
+    root = Path(config.memory_dir).resolve()
+    target = Path(path)
+    resolved = target.resolve()
+    for candidate in (target.parent.resolve() / target.name, resolved):
+        if candidate.parent != root:
+            continue
+        if candidate.name == "preferences.db" or candidate.name.startswith("preferences.db-"):
+            raise ValueError("use memory_profile to edit preferences")
+        if candidate.name in MEMORY_FILES:
+            if target.is_symlink():
+                raise ValueError("cannot edit linked memory files")
+            return MemoryManager(str(root), config.workspace_dir)
+    return None
+
+
+def _task_id(handler: Any) -> str:
+    return str(getattr(getattr(handler, "task_contract", None), "task_id", "") or "")
+
+
 def _make_file_write_handler(config: AgentConfig):
     """创建 file_write 的 ToolHandler 适配器."""
     def _handler(
@@ -503,7 +554,21 @@ def _make_file_write_handler(config: AgentConfig):
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            if mode == "prepend":
+            memory = _memory_writer(config, path)
+            if memory is not None:
+                def update(current: str | None) -> str:
+                    if mode == "prepend":
+                        return content + (current or "")
+                    if mode == "append":
+                        return (current or "") + content
+                    if current:
+                        raise ValueError("memory conflict: use file_read then file_patch, not overwrite")
+                    return content
+
+                memory.edit_from_tool(
+                    Path(path).name, update, tool="file_write", task_id=_task_id(handler),
+                )
+            elif mode == "prepend":
                 old = open(path, "r", encoding="utf-8").read() if os.path.exists(path) else ""
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(content + old)
@@ -552,7 +617,11 @@ def _make_file_patch_handler(config: AgentConfig):
                 next_prompt="\n",
                 action=StepAction.CONTINUE,
             )
-        result = file_patch(path, old_content, new_content)
+        try:
+            memory = _memory_writer(config, path)
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "msg": str(exc)}
+        result = file_patch(path, old_content, new_content, memory=memory, task_id=_task_id(handler))
         if isinstance(result, dict) and result.get("status") == "success":
             _record_assistant_write(config, path, "file_patch")
         yield f"\n{str(result)}\n"

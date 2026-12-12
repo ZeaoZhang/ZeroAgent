@@ -1,7 +1,6 @@
 """Discord Bot 前端 for ZeroAgent.
 
-使用 discord.py 库。适配 ZeroAgent 的 AgentRunner 接口。
-支持 per-chat agent 隔离, 每个频道/私信有独立的对话历史。
+使用 discord.py 库。通过 SessionRouter 隔离频道和私信的会话。
 
 Usage:
     python -m zero_agent.extensions.builtin.channels.providers.discord_app
@@ -12,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import queue as Q
 import re
 import sys
 import threading
@@ -21,38 +19,27 @@ from collections import OrderedDict
 
 _PROJECT_ROOT =os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 _TEMP_DIR = os.path.join(_PROJECT_ROOT, "temp")
-MEDIA_DIR = os.path.join(_TEMP_DIR, "discord_media")
 ACTIVE_FILE = os.path.join(_TEMP_DIR, "discord_active_channels.json")
 ACTIVE_TTL_SECONDS = 30 * 24 * 3600
 EXIT_CHANNEL_TEXTS = {"退出该频道", "退出此频道", "退出频道"}
 EXIT_THREAD_TEXTS = {"退出该子区", "退出此子区", "退出子区"}
-os.makedirs(MEDIA_DIR, exist_ok=True)
 
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
+from zero_agent.extensions.builtin.channels.shared.session_router import ChannelSession, SessionRouter
 from zero_agent.extensions.builtin.channels.common import (
     AgentBotMixin,
+    IMAGE_EXTS,
     channel_is_linked,
-    PROMPT_CAPABILITY_FILE_DELIVERY,
-    HELP_TEXT,
     clean_reply,
     ensure_single_instance,
-    format_restore,
     group_chats_allowed,
     load_keys,
     public_access,
     redirect_log,
     require_runtime,
-    resolve_output_files,
-    runner_workspace_dir,
+    output_files,
     split_text,
     strip_files,
-    terminal_reply_text,
-    terminal_output_text,
-    terminal_notice,
 )
-from zero_agent.extensions.builtin.channels.shared.continue_cmd import handle_frontend_command, reset_conversation
-from zero_agent.extensions.builtin.channels.shared.btw_cmd import handle_frontend_command as handle_btw_frontend_command
 
 _KEYS = load_keys()
 BOT_TOKEN = str(_KEYS.get("discord_bot_token", "") or "").strip()
@@ -92,9 +79,8 @@ def _display_done_text(text):
 
 
 class DiscordApp(AgentBotMixin):
-    """Discord Bot 前端, 使用 AgentBotMixin + per-chat ZeroAgent 隔离.
+    """Discord Bot 前端, 使用 AgentBotMixin 和 SessionRouter.
 
-    每个频道/私信维护独立的 ZeroAgent 实例和对话历史 (LRU 上限 200).
     频道激活机制: @mention 激活, 30 天 TTL, 支持 "退出频道" 手动取消.
 
     Attributes:
@@ -102,7 +88,6 @@ class DiscordApp(AgentBotMixin):
         background_tasks: 后台 asyncio Task 集合, 防止被 GC 回收.
         _channel_cache: 已解析的 Discord 频道缓存 (LRU, 上限 500).
         _active_channels: 活跃频道字典 {chat_id: {last_seen}}.
-        _runners: per-chat AgentRunner 缓存 (LRU, 上限 200).
     """
 
     label = "Discord"
@@ -110,16 +95,8 @@ class DiscordApp(AgentBotMixin):
     split_limit = 1900
 
     def __init__(self):
-        """初始化 DiscordApp.
-
-        创建默认 runner 用于兼容性检查, 配置 discord.py Intents
-        (message_content, guilds, dm_messages), 绑定事件回调.
-        """
-        # 创建初始 runner 仅用于兼容性检查; 实际每个 chat 有独立 runner
-        za = ZeroAgent()
-        default_runner = AgentRunner(za)
-        default_runner.verbose = False
-        super().__init__(default_runner, {})
+        """配置 discord.py Intents 和事件回调，登录后取得 bot ID。"""
+        self.router = None
 
         intents = discord.Intents.default()
         intents.message_content = True
@@ -132,9 +109,12 @@ class DiscordApp(AgentBotMixin):
         self._channel_cache = OrderedDict()
         self._active_channels = self._load_active_channels()
         self._active_lock = threading.Lock()
-        # LRU 缓存: per-chat AgentRunner 实例 (上限 200)
-        self._runners = OrderedDict()
-        self._agent_lock = threading.Lock()
+
+        @self.client.event
+        async def setup_hook():
+            # discord.py supplies the stable bot ID after login, before gateway events.
+            if self.router is None:
+                self._setup_runtime(self.client.user.id)
 
         @self.client.event
         async def on_ready():
@@ -145,6 +125,11 @@ class DiscordApp(AgentBotMixin):
         async def on_message(message):
             """消息回调, 转发到 _handle_message."""
             await self._handle_message(message)
+
+    def _setup_runtime(self, bot_id):
+        router = SessionRouter(self.source, bot_id)
+        require_runtime(router, self.label, discord_bot_token=BOT_TOKEN, discord_allowed_users=ALLOWED)
+        super().__init__(router, {})
 
     def _chat_id(self, message):
         """从消息对象提取会话标识.
@@ -235,7 +220,7 @@ class DiscordApp(AgentBotMixin):
             self._save_active_channels()
 
     def _deactivate_channel(self, chat_id):
-        """手动取消激活频道, 中止当前任务.
+        """手动取消激活频道.
 
         Args:
             chat_id: 频道标识.
@@ -246,62 +231,31 @@ class DiscordApp(AgentBotMixin):
         with self._active_lock:
             changed = self._active_channels.pop(chat_id, None) is not None
             self._save_active_channels()
-        # 停止该频道的运行中任务
-        state = self.user_tasks.get(chat_id)
-        if state:
-            state["running"] = False
-        try:
-            self._get_runner(chat_id).abort()
-        except Exception as e:
-            print(f"[Discord] deactivate abort failed for {chat_id}: {e}")
         return changed
 
-    def _get_runner(self, chat_id):
-        """获取或创建 per-chat AgentRunner (LRU 缓存, 隔离对话历史).
-
-        每个 chat 有独立的 ZeroAgent + AgentRunner 实例.
-        超过 200 个缓存时淘汰最早未使用的.
-
-        Args:
-            chat_id: 会话标识.
-
-        Returns:
-            该 chat 对应的 AgentRunner 实例.
-        """
-        with self._agent_lock:
-            r = self._runners.get(chat_id)
-            if r is None:
-                za = ZeroAgent()
-                r = AgentRunner(za)
-                r.verbose = False
-                self._runners[chat_id] = r
-                if len(self._runners) > 200:
-                    old_chat_id, _old_runner = self._runners.popitem(last=False)
-                    print(f"[Discord] dropped runner cache entry: {old_chat_id}")
-            else:
-                self._runners.move_to_end(chat_id)  # LRU: 标记为最近使用
-            return r
-
-    async def _download_attachments(self, message):
-        """下载消息中的附件到本地 MEDIA_DIR.
+    async def _download_attachments(self, message, session: ChannelSession):
+        """下载消息中的附件到当前消息的媒体目录.
 
         Args:
             message: discord.Message 实例.
 
         Returns:
-            本地文件路径列表.
+            本地文件路径及图片路径列表.
         """
-        paths = []
+        paths, images = [], []
         for att in message.attachments:
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", att.filename or f"file_{att.id}")
-            local_path = os.path.join(MEDIA_DIR, f"{att.id}_{safe_name}")
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", os.path.basename(att.filename or f"file_{att.id}"))
+            local_path = os.path.join(session.media_dir, f"{att.id}_{safe_name}")
             try:
                 await att.save(local_path)
                 paths.append(local_path)
+                media_type = getattr(att, "content_type", "") or ""
+                if media_type.startswith("image/") or os.path.splitext(local_path)[1].lower() in IMAGE_EXTS:
+                    images.append(local_path)
                 print(f"[Discord] saved attachment: {local_path}")
             except Exception as e:
                 print(f"[Discord] failed to save attachment {att.filename}: {e}")
-        return paths
+        return paths, images
 
     async def send_text(self, chat_id, content, **ctx):
         """发送文本消息到指定会话.
@@ -333,156 +287,24 @@ class DiscordApp(AgentBotMixin):
             except Exception as e:
                 print(f"[Discord] send error: {e}")
 
-    async def send_done(self, chat_id, raw_text, *, display_text=None, **ctx):
-        """发送 Agent 完成消息, 含文件附件.
-
-        从 raw_text 中提取 [FILE:path] 引用, 通过 Discord 文件上传发送.
-
-        Args:
-            chat_id: 会话标识.
-            raw_text: Agent 的原始输出文本.
-        """
-        files = resolve_output_files(
-            raw_text,
-            workspace_dir=runner_workspace_dir(self._get_runner(chat_id)),
-            fallback_dirs=(MEDIA_DIR, _TEMP_DIR),
-        )
-        # 空摘要（回答里没有 <summary>）不能当成「什么都不发」：
-        # 退回原始回答的清理文本，否则用户只看到「思考中...」
-        body = (
-            display_text
-            if isinstance(display_text, str) and display_text.strip()
-            else _display_done_text(raw_text)
-        )
-        if body and body != "...":
-            await self.send_text(chat_id, body, **ctx)
-        if files:
+    async def send_done(self, chat_id, raw_text, *, session: ChannelSession, display_text=None,
+                        files=None, **ctx):
+        with output_files(raw_text, session, files) as attachments:
+            body = display_text or _display_done_text(raw_text)
+            if body and body != "...":
+                await self.send_text(chat_id, body, **ctx)
             channel = self._channel_cache.get(chat_id)
             if channel:
-                for fpath in files:
+                for path in attachments:
                     try:
-                        await channel.send(file=discord.File(fpath))
+                        upload = discord.File(path)
+                        try:
+                            await channel.send(file=upload)
+                        finally:
+                            upload.close()
                     except Exception as e:
-                        print(f"[Discord] failed to send file {fpath}: {e}")
-                        await self.send_text(chat_id, f"⚠️ 文件发送失败: {os.path.basename(fpath)}", **ctx)
-
-    async def handle_command(self, chat_id, cmd, **ctx):
-        """处理斜杠命令, 使用 per-chat runner 执行.
-
-        覆盖 AgentBotMixin 默认实现, 将对全局 runner 的操作重定向到
-        当前 chat 的隔离 runner.
-
-        Args:
-            chat_id: 会话标识.
-            cmd: 完整命令字符串 (如 "/help", "/stop").
-        """
-        if not channel_is_linked(self.source):
-            return None
-        r = self._get_runner(chat_id)
-        parts = (cmd or "").split()
-        op = (parts[0] if parts else "").lower()
-        if op == "/help":
-            return await self.send_text(chat_id, HELP_TEXT, **ctx)
-        if op == "/stop":
-            state = self.user_tasks.get(chat_id)
-            if state:
-                state["running"] = False
-            r.abort()
-            return await self.send_text(chat_id, "⏹️ 正在停止...", **ctx)
-        if op == "/status":
-            llm = r.get_llm_name() if r.llmclient else "未配置"
-            return await self.send_text(
-                chat_id,
-                f"状态: {'🔴 运行中' if r.is_running else '🟢 空闲'}\nLLM: [{r.llm_no}] {llm}",
-                **ctx,
-            )
-        if op == "/llm":
-            if not r.llmclient:
-                return await self.send_text(chat_id, "❌ 当前没有可用的 LLM 配置", **ctx)
-            if len(parts) > 1:
-                try:
-                    r.next_llm(int(parts[1]))
-                    return await self.send_text(
-                        chat_id, f"✅ 已切换到 [{r.llm_no}] {r.get_llm_name()}", **ctx
-                    )
-                except Exception:
-                    return await self.send_text(
-                        chat_id, f"用法: /llm <0-{len(r.list_llms()) - 1}>", **ctx
-                    )
-            lines = [f"{'→' if cur else '  '} [{i}] {name}" for i, name, cur in r.list_llms()]
-            return await self.send_text(chat_id, "LLMs:\n" + "\n".join(lines), **ctx)
-        if op == "/restore":
-            try:
-                restored_info, err = format_restore()
-                if err:
-                    return await self.send_text(chat_id, err, **ctx)
-                restored, fname, count = restored_info
-                r.abort()
-                r.history.extend(restored)
-                return await self.send_text(
-                    chat_id,
-                    f"✅ 已恢复 {count} 轮对话\n来源: {fname}\n(仅恢复上下文, 请输入新问题继续)",
-                    **ctx,
-                )
-            except Exception as e:
-                return await self.send_text(chat_id, f"❌ 恢复失败: {e}", **ctx)
-        if op == "/continue":
-            return await self.send_text(chat_id, handle_frontend_command(r, cmd), **ctx)
-        if op == "/new":
-            return await self.send_text(chat_id, reset_conversation(r), **ctx)
-        if op == "/btw":
-            answer = await asyncio.to_thread(handle_btw_frontend_command, r, cmd)
-            return await self.send_text(chat_id, answer, **ctx)
-        return await self.send_text(chat_id, HELP_TEXT, **ctx)
-
-    async def run_agent(self, chat_id, text, **ctx):
-        """在隔离的 per-chat agent 上消费 chunk/terminal 输出."""
-        if not channel_is_linked(self.source):
-            return None
-        r = self._get_runner(chat_id)
-        state = {"running": True}
-        self.user_tasks[chat_id] = state
-        terminal = None
-        try:
-            await self.send_text(chat_id, "思考中...", **ctx)
-            dq = r.put_task(
-                text,
-                source=self.source,
-                prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-            )
-            last_ping = time.time()
-            while state["running"]:
-                try:
-                    item = await asyncio.to_thread(dq.get, True, 3)
-                except Q.Empty:
-                    if r.is_running and time.time() - last_ping > self.ping_interval:
-                        await self.send_text(chat_id, "⏳ 还在处理中, 请稍等...", **ctx)
-                        last_ping = time.time()
-                    continue
-                if item.get("type") == "chunk":
-                    continue
-                if item.get("type") != "terminal":
-                    continue
-                terminal = item
-                if item.get("status") == "completed":
-                    await self.send_done(
-                        chat_id,
-                        terminal_output_text(item),
-                        display_text=terminal_reply_text(item),
-                        **ctx,
-                    )
-                else:
-                    await self.send_text(chat_id, terminal_notice(item), **ctx)
-                break
-            if not state["running"] and terminal is None:
-                await self.send_text(chat_id, "⏹️ 已停止", **ctx)
-        except Exception as e:
-            import traceback
-            print(f"[{self.label}] run_agent error: {e}")
-            traceback.print_exc()
-            await self.send_text(chat_id, f"❌ 错误: {e}", **ctx)
-        finally:
-            self.user_tasks.pop(chat_id, None)
+                        print(f"[Discord] failed to send file {path}: {e}")
+                        await self.send_text(chat_id, f"⚠️ 文件发送失败: {os.path.basename(path)}", **ctx)
 
     async def _handle_message(self, message):
         """处理收到的 Discord 消息.
@@ -505,6 +327,9 @@ class DiscordApp(AgentBotMixin):
 
         is_dm = isinstance(message.channel, discord.DMChannel)
         is_guild = message.guild is not None
+        conversation_id = getattr(message.channel, "id", None)
+        if not conversation_id and not is_dm:
+            return
         chat_id = self._chat_id(message)
         now = time.time()
         mentioned = bool(is_guild and self.client.user and self.client.user.mentioned_in(message))
@@ -521,7 +346,7 @@ class DiscordApp(AgentBotMixin):
         if not public_access(ALLOWED) and user_id not in ALLOWED:
             print(f"[Discord] unauthorized user: {user_name} ({user_id})")
             return
-        if is_guild and not group_chats_allowed():
+        if not is_dm and not group_chats_allowed():
             print(f"[Discord] group chat disabled: {chat_id}")
             return
 
@@ -540,17 +365,22 @@ class DiscordApp(AgentBotMixin):
         else:
             content = content.strip()
 
+        session = self.router.bind(
+            conversation_id or user_id, user_id, group=not is_dm, message_id=message.id,
+        )
+
         # "退出频道" / "退出子区" 手动取消激活
         normalized = re.sub(r"\s+", "", content)
         if is_guild and normalized in EXIT_CHANNEL_TEXTS | EXIT_THREAD_TEXTS:
             self._deactivate_channel(chat_id)
+            await asyncio.to_thread(session.command, "/stop")
             label = "子区" if normalized in EXIT_THREAD_TEXTS else "频道"
             await self.send_text(chat_id, f"✅ 已退出该{label}, 之后除非重新 @ 我, 否则不会主动响应。")
             print(f"[Discord] manually deactivated {chat_id} by {user_name} ({user_id})")
             return
 
         # 下载附件并追加到消息文本
-        attachment_paths = await self._download_attachments(message)
+        attachment_paths, image_paths = await self._download_attachments(message, session)
         if attachment_paths:
             paths_text = "\n".join(f"[附件: {p}]" for p in attachment_paths)
             content = f"{content}\n{paths_text}" if content else paths_text
@@ -561,10 +391,10 @@ class DiscordApp(AgentBotMixin):
         print(f"[Discord] message from {user_name} ({user_id}, {'dm' if is_dm else 'guild'}): {content[:200]}")
 
         if content.startswith("/"):
-            return await self.handle_command(chat_id, content)
+            return await self.handle_command(chat_id, content, session=session, images=image_paths)
 
         # 后台执行 agent 任务
-        task = asyncio.create_task(self.run_agent(chat_id, content))
+        task = asyncio.create_task(self.run_agent(chat_id, content, session=session, images=image_paths))
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
 
@@ -574,6 +404,9 @@ class DiscordApp(AgentBotMixin):
         异常断开后递增退避重连 (5s → 300s max),
         稳定运行超过 60s 则重置退避计时器.
         """
+        if not BOT_TOKEN or not ALLOWED:
+            # Reject missing credentials before attempting to log in.
+            self._setup_runtime(None)
         print("[Discord] bot starting...")
         delay, max_delay = 5, 300
         while True:
@@ -591,11 +424,5 @@ class DiscordApp(AgentBotMixin):
 
 if __name__ == "__main__":
     _LOCK_SOCK = ensure_single_instance(19532, "Discord")
-    require_runtime(
-        AgentRunner(ZeroAgent()),
-        "Discord",
-        discord_bot_token=BOT_TOKEN,
-        discord_allowed_users=ALLOWED,
-    )
     redirect_log("dcapp.log", "Discord", ALLOWED)
     asyncio.run(DiscordApp().start())

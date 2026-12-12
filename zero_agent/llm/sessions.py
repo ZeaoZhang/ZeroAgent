@@ -2080,6 +2080,8 @@ class LiteLLMSession:
     def _record_usage(self, usage: Any, streamed_text: str = "") -> None:
         """Record normalized token usage and cache metadata."""
         if usage is None:
+            self._last_prompt_tokens = 0
+            self._cache_metrics_available = False
             if streamed_text:
                 self._total_output_tokens += max(len(streamed_text) // 3, 1)
             self._total_requests += 1
@@ -2089,14 +2091,15 @@ class LiteLLMSession:
         # Raw Anthropic usage reports uncached input separately; LiteLLM's
         # normalized Usage already folds cache read/creation into prompt_tokens.
         self._last_prompt_tokens = prompt_total_tokens(usage, metrics)
-        self._total_input_tokens += metrics["input_tokens"]
+        self._total_input_tokens += self._last_prompt_tokens
         self._total_output_tokens += metrics["output_tokens"]
         self._total_cache_read_tokens += metrics["cache_read_tokens"]
         self._total_cache_creation_tokens += metrics["cache_creation_tokens"]
         self._total_cache_miss_tokens += metrics["cache_miss_tokens"]
         self._total_cached_tokens = self._total_cache_read_tokens
         self._cache_metrics_available = (
-            self._cache_metrics_available or usage_has_cache_metrics(usage)
+            (self._total_requests == 0 or self._cache_metrics_available)
+            and usage_has_cache_metrics(usage)
         )
         self._total_requests += 1
 

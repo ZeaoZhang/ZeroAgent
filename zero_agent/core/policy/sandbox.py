@@ -62,6 +62,22 @@ def resolve_mode(config: object) -> str:
     return DEFAULT_MODE
 
 
+def _platform_mode() -> str | None:
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return None
+
+
+def cached_probe(root: str | None, mode: str) -> bool | None:
+    """Read cached sandbox availability, with None for an unprobed configuration."""
+    platform_mode = _platform_mode()
+    if platform_mode is None or mode not in {"auto", platform_mode} or _normalize_root(root) is None:
+        return False
+    return _PROBE_CACHE.get(platform_mode)
+
+
 def _normalize_root(root: str) -> str | None:
     """校验并规范化写入根.
 
@@ -346,14 +362,9 @@ def wrap_command(
     if mode == "off":
         return cmd, False, ""
 
-    normalized = mode
-    if normalized == "auto":
-        if sys.platform == "darwin":
-            normalized = "macos"
-        elif sys.platform.startswith("linux"):
-            normalized = "linux"
-        else:
-            return cmd, False, f"平台 {sys.platform} 不支持沙箱，已降级"
+    normalized = _platform_mode() if mode == "auto" else mode
+    if normalized is None:
+        return cmd, False, f"平台 {sys.platform} 不支持沙箱，已降级"
 
     writable_root = _normalize_root(root or "")
     if writable_root is None:

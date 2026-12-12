@@ -39,7 +39,7 @@
 | `tools/registry.py` `register` | 同名覆盖前记录快照，支持按归属回滚 | 插件替换内置工具后可恢复 |
 | `core/types.py` `PendingTaskState` | `waiting_kind` 增加 `approval` | 支持待批准操作 |
 | `memory/manager.py` | SOP 是 L3；提示词只注入结构说明与 L1 索引，正文按需 `file_read` | SOP 已经是渐进式加载 |
-| MCP | `extensions/builtin/mcp_client.py` 已实现 stdio | HTTP 传输未实现 |
+| MCP | 本地 stdio 和远程 Streamable HTTP | 支持工具筛选、权限声明和显式 OAuth 登录 |
 
 ### 已具备的基础
 
@@ -278,22 +278,22 @@ CLI 退出、桌面端删除/重置会话时显式调用，进程退出时另有
 - 目录结构完全对齐 `~/.dsh/skills`：一个目录一个 `SKILL.md`，YAML frontmatter 带 `name` 与 `description`。
 - 外部 skill 可以直接软链进来，无需改写。
 - 提示词中只注入“名字 + 一句话描述”，正文由模型按需读取（与 pi 的按需加载一致）。
-- skill 是只读来源，运行时不为它提供写入口。
+- 模型按需读取技能；用户通过 `zero-agent skills` 安装、打包、更新或停用。非托管目录不能通过该命令覆盖或删除。
 
 ### 7.3 MCP
 
 - 单个 `mcp.json`，使用社区标准的 `mcpServers` 键，靠字段形状判断传输方式（`command` → stdio，`url` → HTTP）。
-- 支持 `${ENV}` 替换，凭据只存在环境变量里。
+- 支持 `${ENV}` 替换；可用授权码和 PKCE 登录，授权凭据与服务配置分开保存。
 - 工具名统一加前缀 `mcp__<server>__<tool>`，避免与内置工具重名。
-- MCP SDK 在首次使用时才导入；未配置时零依赖。
+- 不依赖 MCP SDK。`zero-agent mcp list` 只读配置，`zero-agent mcp check <name>` 检查指定连接。
 - 由 `extensions/builtin/mcp_client.py` 实现，核心代码不出现 MCP 概念。
 
 **实现说明（当前状态）**：
 
-- 首版只实现 **stdio** 传输，且**不依赖 MCP SDK**——按 newline-delimited JSON-RPC 手写，
-  因此未配置 MCP 时进程内不出现 `mcp` 模块（满足零依赖要求）。
-- 配置里只有 `url`（HTTP 传输）的 server 会被记录一条警告后跳过；HTTP 传输待后续实现。
-- 子进程在进程退出时由 `atexit` 统一关闭。
+- `command` 使用按行分隔的 JSON-RPC；`url` 选择 Streamable HTTP，支持 JSON 和 SSE 响应。两者不可同时声明。
+- 远程服务使用 HTTPS。仅限本机开发时，可对字面回环地址显式设置 `allowInsecureLocalhost: true`。
+- `enabledTools` 按服务端原始名称筛选；空列表不注册工具。`toolPolicies` 可按工具覆盖服务级副作用声明。工具门控仍受 `permissions.mode` 控制。
+- OAuth 需要显式运行 `zero-agent mcp login <name>`，服务须允许 `http://127.0.0.1:<动态端口>/callback` 回调。`zero-agent mcp logout <name>` 清除本机授权。
 
 ## 八、审批与恢复
 
@@ -535,10 +535,10 @@ extensions:
   - 门控能阻断危险调用，且插件抛异常时仍然是阻断。
   - `on_llm_request` 能修改请求且不破坏流式。
 
-### 阶段 2：skill 与 MCP（✅ 已实现；MCP 暂只支持 stdio）
+### 阶段 2：skill 与 MCP（已实现）
 
 - 内置 `skills_index.py`：扫描目录、注入描述、支持 `~/.dsh/skills` 软链。
-- 内置 `mcp_client.py`：读取 `mcp.json`，按需导入 SDK，注册带前缀的工具。
+- 内置 `mcp_client.py`：读取 `mcp.json`，筛选并注册带前缀的工具。
 - 验收：
   - 软链 `~/.dsh/skills` 后 skill 可见，未改一行代码。
   - 新增 `mcp.json` 后工具出现；文件损坏时只跳过该项。

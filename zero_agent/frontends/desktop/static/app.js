@@ -3246,8 +3246,26 @@ function formatSchedulerStatus(data) {
     for (const task of tasks) {
       const state = task.enabled ? 'enabled' : 'disabled';
       const schedule = task.schedule || 'no schedule';
-      const run = task.status ? `, ${task.status}` : '';
-      lines.push(`- ${task.name}: ${state}, ${schedule}${run}`);
+      lines.push(`- ${task.name}: ${state}, ${schedule}`);
+      if (!task.run_id && !task.status) continue;
+      const details = [];
+      if (task.run_id) details.push(`run=${task.run_id}`);
+      if (task.status) details.push(`execution=${task.status}`);
+      if (task.verification) details.push(`verification=${task.verification}`);
+      if (task.delivery_status) {
+        details.push(`delivery=${task.delivery_status}`, `attempts=${task.delivery_attempts ?? 0}`);
+        if (task.target) details.push(`target=${task.target}`);
+        if (task.receipt_id) details.push(`receipt=${task.receipt_id}`);
+        if (task.delivery_status === 'retry' && task.next_delivery_at > 0) {
+          details.push(`next retry=${new Date(task.next_delivery_at * 1000).toISOString()}`);
+        }
+        if (task.delivery_error) details.push(`error=${task.delivery_error}`);
+      }
+      lines.push(`  ${details.join('  ')}`);
+      if (task.delivery_status === 'unknown' && task.run_id && Number.isSafeInteger(task.delivery_attempts)) {
+        lines.push(`  Check the destination manually, then /scheduler resolve ${task.delivery_attempts} ${task.run_id} sent|unsent. ` +
+          'Use unsent only if you confirmed non-delivery; it allows a retry.');
+      }
     }
   }
   if (waiting.length) {
@@ -3260,15 +3278,25 @@ function formatSchedulerStatus(data) {
       );
     }
   }
-  lines.push('', 'Commands: /scheduler start | /scheduler reply <run-id-or-wait-id> <answer>');
+  lines.push('', 'Commands: /scheduler start | /scheduler reply <run-id-or-wait-id> <answer>',
+    '/scheduler runs [task] | /scheduler resolve <attempt> <run_id> sent|unsent (unknown deliveries only)');
   return lines.join('\n');
 }
 
 async function handleSchedulerCommand(arg) {
   const raw = (arg || '').trim();
-  if (!raw) {
+  if (!raw || raw.toLowerCase() === 'status') {
     const status = await window.zeroAgent.rpc('scheduler/status', {});
     showSystem(formatSchedulerStatus(status));
+    return;
+  }
+  if (/^(runs|resolve)(?:\s|$)/i.test(raw)) {
+    try {
+      const result = await window.zeroAgent.resolveSlash('/scheduler', raw);
+      showSystem(result.message || result.error);
+    } catch (err) {
+      showSystem(`Scheduler: ${err.message || err}`);
+    }
     return;
   }
   const replyMatch = raw.match(/^reply\s+(\S+)\s+([\s\S]+)$/i);
@@ -3290,12 +3318,14 @@ async function handleSchedulerCommand(arg) {
     showSystem(formatSchedulerStatus(status));
     return;
   }
-  showSystem('Usage: /scheduler, /scheduler start, or /scheduler reply <run-id-or-wait-id> <answer>');
+  showSystem('Usage: /scheduler | /scheduler start | /scheduler reply <run-id-or-wait-id> <answer>\n' +
+    '/scheduler runs [task] | /scheduler resolve <attempt> <run_id> sent|unsent\n' +
+    'For unknown deliveries, check the destination first. Only unsent allows a retry.');
 }
 
 async function handleSlash(cmd) {
-  const [name, ...rest] = cmd.trim().slice(1).split(/\s+/);
-  const arg = rest.join(' ');
+  const [, name, rest = ''] = cmd.trim().slice(1).match(/^(\S*)(?:\s+([\s\S]*))?$/);
+  const arg = name === 'scheduler' ? rest : rest.replace(/\s+/g, ' ');
   const sess = state.sessions.get(state.activeId);
 
   switch (name) {
@@ -3821,6 +3851,324 @@ async function saveSettings() {
   } finally {
     if (saveBtn) saveBtn.disabled = false;
   }
+}
+
+// ─── Task center ──────────────────────────────────────────────────────────
+function initWorkbench() {
+  const dialog = $('workbench');
+  const confirm = $('workbench-confirm');
+  const refresh = $('workbench-refresh');
+  const nav = $('workbench-nav');
+  const status = $('workbench-status');
+  const content = $('workbench-content');
+  const views = { runs: '任务待办', memory: '记忆历史', skills: '技能', mcp: 'MCP', diagnostics: '设置与诊断' };
+  const selectors = new Map();
+  let view = 'runs';
+  let snapshot, preview, proposed;
+  let generation = 0;
+  let submitting = false;
+
+  // History includes user-written text. Never treat it as HTML or Markdown.
+  function element(tag, text, className = '') {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function button(label, handler) {
+    const node = element('button', label, 'btn');
+    node.type = 'button';
+    node.addEventListener('click', handler);
+    return node;
+  }
+  function line(...items) {
+    const node = element('div', null, 'wb-line');
+    node.append(...items);
+    return node;
+  }
+  function note(text) {
+    return element('p', text, 'wb-note');
+  }
+  function time(seconds) {
+    return seconds > 0 ? new Date(seconds * 1000).toLocaleString() : '';
+  }
+  function indicator(label, value) {
+    const tone = ['error', 'failed', 'blocked'].includes(value) ? 'error'
+      : ['warn', 'unknown', 'retry', 'waiting', 'unverified'].includes(value) ? 'warn'
+      : ['ok', 'success', 'verified', 'sent'].includes(value) ? 'ok' : '';
+    return element('span', `${label} ${value || '—'}`, `wb-state ${tone}`);
+  }
+  function propose(label, warning, body) {
+    proposed = body;
+    $('workbench-confirm-title').textContent = `确认${label}？`;
+    $('workbench-warning').textContent = warning;
+    $('workbench-accept').textContent = `确认${label}`;
+    confirm.showModal();
+  }
+
+  function action(label, warning, body) {
+    return button(label, () => propose(label, warning, body));
+  }
+
+  function renderRun(row, run) {
+    row.append(line(element('h3', run.name), element('time', time(run.started_at))),
+      line(indicator('执行', run.status), indicator('验证', run.verification), indicator('投递', run.delivery_status)));
+    const details = [run.run_id, run.target && `目标 ${run.target}`, `尝试 ${run.delivery_attempts ?? 0} 次`,
+      run.receipt_id && `回执 ${run.receipt_id}`, run.delivery_error];
+    if (run.delivery_status === 'retry' && run.next_delivery_at) details.push(`下次重试 ${time(run.next_delivery_at)}`);
+    row.append(note(details.filter(Boolean).join(' · ')));
+    const children = Object.entries(run.children || {}).map(([state, count]) => `${state} × ${count}`);
+    if (children.length) row.append(note(`子任务：${children.join(' · ')}`));
+    if (run.delivery_status !== 'unknown' || !run.run_id) return;
+    if (run.pending_decision) {
+      row.append(note('已提交判断，等待调度器处理。'));
+      return;
+    }
+    if (!Number.isSafeInteger(run.delivery_attempts)) return;
+    const body = { action: 'resolve', run_id: run.run_id, expected_attempt: run.delivery_attempts };
+    const target = `${run.name} · ${run.run_id} · ${run.target || '目标渠道'} · 投递尝试 ${run.delivery_attempts}`;
+    row.append(element('p', '请先核对目标渠道。无法确认时，请勿标记。', 'wb-caution'),
+      line(action('标记已送达', `将停止重试。请确认目标渠道已收到报告。\n${target}`, { ...body, decision: 'sent' }),
+        action('标记未送达', `调度器将获准重试，可能重复投递。仅在确认未收到报告时继续。\n${target}`,
+          { ...body, decision: 'unsent' })));
+  }
+
+  function renderWaiting(row, item) {
+    row.append(line(element('h3', item.name), indicator('等待', item.kind === 'approval' ? '审批' : '答复')),
+      element('p', item.question || '任务正在等待你的答复。', 'wb-question'));
+    if (item.pending_reply) {
+      row.append(note('答复已排队，等待调度器继续。'));
+      return;
+    }
+    if (!item.wait_id) {
+      row.append(note('旧任务没有待答编号，可通过 /scheduler waiting 查看。'));
+      return;
+    }
+    function reply(answer) {
+      propose('提交答复', `${item.name} · ${item.question || '待答问题'}\n你的答复：${answer}`,
+        { action: 'reply', wait_id: item.wait_id, answer });
+    }
+    const choices = (item.candidates || []).filter(candidate => typeof candidate === 'string' && candidate.trim());
+    if (choices.length) row.append(line(...choices.map(choice => button(choice, () => reply(choice)))));
+    const input = element('textarea', null, 'wb-answer');
+    input.rows = 2;
+    input.placeholder = '输入答复';
+    input.setAttribute('aria-label', `答复 ${item.name}`);
+    const send = button('提交答复', () => {
+      const answer = input.value.trim();
+      if (answer) reply(answer);
+    });
+    send.disabled = true;
+    input.addEventListener('input', () => { send.disabled = !input.value.trim(); });
+    row.append(line(input, send));
+  }
+
+  function renderRuns() {
+    const waiting = snapshot.waiting || [];
+    const priority = new Map();
+    const waitingRuns = new Set(waiting.map(item => item.run_id).filter(Boolean));
+    for (const run of snapshot.runs) {
+      if (waitingRuns.has(run.run_id)) continue;
+      if (run.delivery_status === 'unknown') {
+        priority.set(run, '核对目标渠道的收件记录。');
+      } else if (run.is_current) {
+        if (['failed', 'gave_up', 'cancelled', 'budget_exhausted', 'interrupted'].includes(run.status)) {
+          priority.set(run, '检查任务执行记录和失败原因。');
+        } else if (['blocked', 'failed'].includes(run.delivery_status)) {
+          priority.set(run, '检查投递目标配置、允许名单和报告文件。');
+        }
+      }
+    }
+    const queuedCount = waiting.filter(item => item.pending_reply).length
+      + [...priority.keys()].filter(run => run.delivery_status === 'unknown' && run.pending_decision).length;
+    const count = waiting.length + priority.size - queuedCount;
+    const sources = { runs: '运行记录', waiting: '待答任务' };
+    const readFailures = snapshot.diagnostics.filter(item => sources[item.name] && item.status === 'error');
+    content.append(element('h3', readFailures.length ? '待处理 · 读取失败' : `待处理 · ${count}`, 'wb-inbox-heading'));
+    for (const item of readFailures) content.append(element('p', `${sources[item.name]}：${item.detail}`, 'wb-caution'));
+    if (queuedCount) content.append(note(`${queuedCount} 项已提交，等待调度器处理。`));
+    if (!count && !queuedCount && !readFailures.length) content.append(element('p', '暂无需要处理的任务。', 'wb-empty'));
+    for (const item of waiting) {
+      const row = element('article');
+      renderWaiting(row, item);
+      content.append(row);
+    }
+    for (const [run, guidance] of priority) {
+      const row = element('article');
+      renderRun(row, run);
+      if (run.delivery_status !== 'unknown') row.append(note(guidance));
+      content.append(row);
+    }
+    const history = element('details', null, 'wb-history');
+    const recent = snapshot.runs.filter(run => !priority.has(run) && !waitingRuns.has(run.run_id));
+    history.append(element('summary', `运行历史 · ${recent.length}`));
+    for (const run of recent) {
+      const row = element('article');
+      renderRun(row, run);
+      history.append(row);
+    }
+    content.append(history);
+  }
+
+  function renderChange(row, change) {
+    const details = element('details');
+    const summary = element('summary');
+    summary.append(element('strong', change.path),
+      element('span', [change.source, change.task_id, time(change.created_at)].filter(Boolean).join(' · '), 'wb-note'));
+    details.append(summary);
+    for (const [label, value] of [['变更前', change.before], ['变更后', change.after]]) {
+      const text = element('pre', value == null ? '（不存在）' : value || '（空）');
+      text.tabIndex = 0;
+      text.setAttribute('aria-label', label);
+      details.append(note(label), text);
+    }
+    if (change.id && change.undoable !== false) {
+      const risk = change.before === null ? '将删除本次新增的内容' : '将恢复为变更前的内容';
+      details.append(action('撤销', `${risk}。如果内容已更新，撤销会被拒绝。\n${change.path}`, { action: 'undo', id: change.id }));
+    } else {
+      details.append(note('此记录不可撤销。'));
+    }
+    row.append(details);
+  }
+
+  function renderOrganizer() {
+    content.append(line(button('预览整理', () => load({ action: 'organize', apply: false })),
+      note('预览不会修改记忆。展开记录可对照变更前后的内容。')));
+    if (!preview) return;
+    const panel = element('div', null, 'wb-preview');
+    panel.append(element('h3', `预计整理 ${preview.changes.length} 项 · 跳过 ${preview.skipped.length} 项`));
+    for (const item of preview.changes) panel.append(note(`${item.path} · 移除 ${item.removed} · ${item.reason}`));
+    if (preview.changes.length) {
+      panel.append(action('应用整理', '将重新读取并整理当前记忆。若预览后内容有变化，结果可能不同。请先核对预览。',
+        { action: 'organize', apply: true }));
+    }
+    content.append(panel);
+  }
+
+  function render() {
+    for (const [key, btn] of selectors) btn.setAttribute('aria-pressed', String(key === view));
+    content.setAttribute('aria-label', views[view]);
+    content.replaceChildren();
+    content.scrollTop = 0;
+    if (!snapshot) return;
+    if (view === 'runs') {
+      renderRuns();
+      return;
+    }
+    const rows = snapshot[view];
+    if (view === 'memory') renderOrganizer();
+    if (view === 'diagnostics') {
+      content.append(line(button('用户画像', () => { dialog.close(); openMemorySettings(); }),
+        button('渠道设置', () => { dialog.close(); openChannelSettings(); })));
+    }
+    const headings = { memory: '记忆变更', skills: '本地技能', mcp: 'MCP 服务', diagnostics: '运行诊断' };
+    content.append(element('h3', `${headings[view]} · ${rows.length}`, 'wb-heading'));
+    if (!rows.length) {
+      const empty = { memory: '暂无记忆变更。', skills: '尚未安装技能。', mcp: '尚未配置 MCP 服务。', diagnostics: '暂无诊断结果。' };
+      content.append(element('p', empty[view], 'wb-empty'));
+    }
+    for (const item of rows) {
+      const row = element('article');
+      if (view === 'memory') renderChange(row, item);
+      if (view === 'skills') {
+        const label = item.enabled ? '停用' : '启用';
+        const head = line(element('h3', item.name), note(item.version || '未标注版本'));
+        if (item.enabled || item.compatible) {
+          head.append(action(label, `${label}技能：${item.name}\n仅启用来源可信且已审阅的技能。`,
+            { action: 'skill', name: item.name, enabled: !item.enabled }));
+        }
+        row.append(head, note(`${item.enabled ? '已启用' : '已停用'} · ${item.compatible ? '兼容' : '版本不兼容'}`));
+      }
+      if (view === 'mcp') {
+        const auth = item.authorized == null ? '授权不适用' : item.authorized ? '已授权' : '未授权';
+        row.append(line(element('h3', item.name), note(item.transport)), note(`${item.enabled ? '已启用' : '已停用'} · ${auth}`));
+      }
+      if (view === 'diagnostics') row.append(line(element('h3', item.name), indicator('', item.status)), note(item.detail));
+      content.append(row);
+    }
+  }
+
+  async function load(body) {
+    if (submitting) return;
+    const request = ++generation;
+    selectors.get(view).focus();
+    snapshot = preview = null;
+    refresh.disabled = true;
+    status.className = '';
+    status.textContent = body ? '正在处理…' : '正在刷新…';
+    content.setAttribute('aria-busy', 'true');
+    render();
+    let notice = '';
+    if (body) {
+      submitting = true;
+      try {
+        const reply = await window.zeroAgent.rpc('workbench/action', body);
+        if (!reply?.ok) throw reply;
+        if (body.action === 'organize' && !body.apply) {
+          if (!reply.result?.dry_run || !Array.isArray(reply.result.changes)) throw reply;
+          preview = reply.result;
+        }
+        notice = { organize: body.apply ? '已整理记忆。' : '已生成预览，尚未写入。',
+          undo: '已撤销变更。', skill: '已更新技能设置。', resolve: '核对结果已提交。',
+          reply: '答复已排队，等待调度器继续。' }[body.action];
+      } catch (err) {
+        status.className = 'wb-caution';
+        notice = err?.status === 409 || err?.data?.conflict || err?.conflict
+          ? '操作冲突：状态已变化，请核对最新记录。' : '操作未确认，请核对最新状态后再试。';
+      } finally {
+        submitting = false;
+      }
+    }
+    if (!dialog.open) return;
+    try {
+      const data = await window.zeroAgent.rpc('workbench/get');
+      if (request !== generation || !dialog.open) return;
+      if (!data?.ok || !Object.keys(views).every(key => Array.isArray(data[key]))) throw data;
+      snapshot = data;
+      render();
+      status.textContent = notice || `已更新 · ${new Date().toLocaleTimeString()}`;
+    } catch (err) {
+      if (request !== generation || !dialog.open) return;
+      status.className = 'wb-caution';
+      status.textContent = notice + (err?.status === 401 || err?.status === 403
+        ? '请从桌面应用重新打开以验证身份。' : '刷新失败，请检查本地服务后重试。');
+    } finally {
+      if (request === generation) {
+        refresh.disabled = false;
+        content.setAttribute('aria-busy', 'false');
+      }
+    }
+  }
+
+  for (const [key, label] of Object.entries(views)) {
+    const btn = button(label, () => {
+      view = key;
+      render();
+    });
+    btn.setAttribute('aria-controls', 'workbench-content');
+    selectors.set(key, btn);
+    nav.append(btn);
+  }
+  $('workbench-btn').addEventListener('click', () => {
+    view = 'runs';
+    dialog.showModal();
+    return load();
+  });
+  refresh.addEventListener('click', () => load());
+  $('workbench-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    snapshot = preview = null;
+    content.replaceChildren();
+  });
+  $('workbench-cancel').addEventListener('click', () => confirm.close());
+  $('workbench-accept').addEventListener('click', () => {
+    if (!confirm.open) return;
+    confirm.close();
+    return load(proposed);
+  });
+  // Let the native dialogs handle Escape and focus, not chat shortcuts.
+  for (const panel of [dialog, confirm]) panel.addEventListener('keydown', e => e.stopPropagation());
 }
 
 // ─── Channel Settings ────────────────────────────────────────────────────
@@ -4968,7 +5316,7 @@ function updateModelStatus() {
   const cacheStatus = usage.cacheMetricsAvailable
     ? `${Number(usage.cacheHitRate || 0).toFixed(1)}%`
     : 'n/a';
-  tokenUsageEl.textContent = `${totalK}K / ${limitK}K · Cache: ${cacheStatus}`;
+  tokenUsageEl.textContent = `${usage.contextEstimated ? '≈' : ''}${totalK}K / ${limitK}K · Cache: ${cacheStatus}`;
 
   const percent = usage.limit > 0 ? (usage.total / usage.limit) * 100 : 0;
   tokenUsageEl.className = 'token-info';
@@ -5227,6 +5575,7 @@ const imagePreviews = document.getElementById('image-previews');
 
   // ─── Button Event Listeners ────────────────────────────────────────────
   $('new-session-btn')?.addEventListener('click', newSession);
+  initWorkbench();
 
   // ─── Channel Settings ───────────────────────────────────────────────────
   channelSettingsBtn?.addEventListener('click', toggleChannelSettings);

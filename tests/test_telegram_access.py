@@ -31,21 +31,22 @@ def _message(text: str = "hello"):
     return update, sent
 
 
-def _patch_runner(monkeypatch, module):
+def _context():
+    return SimpleNamespace(application=SimpleNamespace(create_task=lambda coro: coro.close()))
+
+
+def _patch_router(monkeypatch, module):
     put_calls: list[str] = []
 
     def put_task(prompt, **_kwargs):
         put_calls.append(prompt)
         return object()
 
-    class FakeAsyncio:
-        @staticmethod
-        def create_task(coro):
-            coro.close()
-            return None
+    def bind(chat_id, actor_id, *, group, **_kwargs):
+        assert str(chat_id) == ("-10" if group else str(actor_id))
+        return SimpleNamespace(put_task=put_task)
 
-    monkeypatch.setattr(module.runner, "put_task", put_task)
-    monkeypatch.setattr(module, "asyncio", FakeAsyncio())
+    monkeypatch.setattr(module, "router", SimpleNamespace(bind=bind))
     return put_calls
 
 
@@ -73,45 +74,46 @@ def test_allow_list_is_normalized_to_strings(telegram_module) -> None:
 
 
 def test_whitelisted_user_reaches_the_runner(telegram_module, monkeypatch) -> None:
-    put_calls = _patch_runner(monkeypatch, telegram_module)
+    put_calls = _patch_router(monkeypatch, telegram_module)
     update, sent = _message("hi")
 
-    asyncio.run(telegram_module.handle_msg(update, SimpleNamespace(user_data={})))
+    asyncio.run(telegram_module.handle_msg(update, _context()))
 
     assert put_calls == ["hi"]
     assert sent == []
 
 
 def test_unknown_user_is_rejected(telegram_module, monkeypatch) -> None:
-    put_calls = _patch_runner(monkeypatch, telegram_module)
+    put_calls = _patch_router(monkeypatch, telegram_module)
     update, sent = _message("hi")
     update.effective_user.id = 2002
 
-    asyncio.run(telegram_module.handle_msg(update, SimpleNamespace(user_data={})))
+    asyncio.run(telegram_module.handle_msg(update, _context()))
 
     assert put_calls == []
     assert sent == ["no"]
 
 
 def test_group_chat_is_rejected_by_default(telegram_module, monkeypatch) -> None:
-    put_calls = _patch_runner(monkeypatch, telegram_module)
+    put_calls = _patch_router(monkeypatch, telegram_module)
     monkeypatch.delenv("ZA_ALLOW_GROUP_CHATS", raising=False)
     update, sent = _message("hi")
     update.effective_chat.type = "group"
 
-    asyncio.run(telegram_module.handle_msg(update, SimpleNamespace(user_data={})))
+    asyncio.run(telegram_module.handle_msg(update, _context()))
 
     assert put_calls == []
     assert sent == []
 
 
 def test_group_chat_runs_when_explicitly_allowed(telegram_module, monkeypatch) -> None:
-    put_calls = _patch_runner(monkeypatch, telegram_module)
+    put_calls = _patch_router(monkeypatch, telegram_module)
     monkeypatch.setenv("ZA_ALLOW_GROUP_CHATS", "1")
     update, _sent = _message("hi")
     update.effective_chat.type = "group"
+    update.effective_chat.id = -10
 
-    asyncio.run(telegram_module.handle_msg(update, SimpleNamespace(user_data={})))
+    asyncio.run(telegram_module.handle_msg(update, _context()))
 
     assert put_calls == ["hi"]
 
@@ -126,11 +128,11 @@ def test_explicit_star_publishes_the_bot(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("TG_ALLOWED_USERS", raising=False)
     module = _telegram()
     importlib.reload(module)
-    put_calls = _patch_runner(monkeypatch, module)
+    put_calls = _patch_router(monkeypatch, module)
     update, sent = _message("hi")
     update.effective_user.id = 999999
 
-    asyncio.run(module.handle_msg(update, SimpleNamespace(user_data={})))
+    asyncio.run(module.handle_msg(update, _context()))
 
     assert module.ALLOWED == {"*"}
     assert put_calls == ["hi"]

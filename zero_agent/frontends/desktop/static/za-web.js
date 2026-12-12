@@ -133,6 +133,10 @@
         return http('/slash/commands');
       case 'slash/resolve':
         return http('/slash/resolve', { method: 'POST', body: params || {} });
+      case 'workbench/get':
+        return http('/workbench', { cache: 'no-store' });
+      case 'workbench/action':
+        return http('/workbench/action', { method: 'POST', body: params });
       case 'scheduler/status':
         return http('/scheduler');
       case 'scheduler/start':

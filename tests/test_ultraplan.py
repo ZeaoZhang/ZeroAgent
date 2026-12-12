@@ -1,6 +1,9 @@
 """Tests for Phase 4 assets — SOPs, UltraPlan, goal mode, packaging."""
 
 import os
+import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
@@ -52,35 +55,68 @@ def test_ultraplan_subagent_propagates_config_and_keeps_logs(monkeypatch, tmp_pa
 
     captured: dict[str, object] = {}
 
-    class FakeProcess:
-        returncode = 0
-        pid = 12345
-
-        def communicate(self, timeout=None):
-            captured["timeout"] = timeout
-            return "", ""
-
-    def fake_popen(cmd, **kwargs):
+    def run_worker(cmd, **kwargs):
         captured["cmd"] = cmd
-        captured["kwargs"] = kwargs
-        return FakeProcess()
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setenv("ZA_CONFIG_PATH", str(tmp_path / "live.yaml"))
-    monkeypatch.setattr(up.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(up.subprocess, "run", run_worker)
     monkeypatch.setattr(up, "_RUN_DIR", str(tmp_path))
     monkeypatch.setattr(up, "_TASK_SLUG", "case")
-    monkeypatch.setattr(up, "_FUNC_SEQ", 0)
 
+    before = time.monotonic()
     output = up._subagent("worker", llm_no=2, timeout=17)
 
     cmd = captured["cmd"]
-    assert "-c" in cmd
-    assert cmd[cmd.index("-c") + 1] == str(tmp_path / "live.yaml")
+    worker_args = cmd[cmd.index("zero_agent.runners.cli") + 1:]
+    assert worker_args[worker_args.index("-c") + 1] == str(tmp_path / "live.yaml")
     assert "--nolog" not in cmd
     assert "--no-user-tools" in cmd
-    assert captured["timeout"] == 17
-    assert captured["kwargs"]["start_new_session"] is True
+    deadline = float(captured["env"]["ZERO_AGENT_SUBAGENT_DEADLINE"])
+    assert before + 17 <= deadline <= time.monotonic() + 17
     assert output.endswith(".out.txt")
+
+
+def test_ultraplan_repeated_worker_preserves_prior_prompt_and_result(monkeypatch, tmp_path):
+    import zero_agent.assets.ga_ultraplan as up
+
+    def run_worker(argv, **kwargs):
+        prompt = Path(argv[argv.index("--func") + 1])
+        prompt.with_suffix(".out.txt").write_text(prompt.read_text())
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(up, "_RUN_DIR", str(tmp_path))
+    monkeypatch.setattr(up.subprocess, "run", run_worker)
+    first = up._subagent("Verifier", "first review")
+    second = up._subagent("Verifier", "follow-up review")
+
+    assert first != second
+    with open(first, encoding="utf-8") as stream:
+        assert stream.read() == "first review"
+    with open(second, encoding="utf-8") as stream:
+        assert stream.read() == "follow-up review"
+
+
+def test_cancelled_ultraplan_worker_does_not_start_next_mapchain_step(monkeypatch, tmp_path):
+    import zero_agent.assets.ga_ultraplan as up
+
+    def run_worker(argv, **kwargs):
+        prompt = Path(argv[argv.index("--func") + 1])
+        prompt.with_suffix(".out.txt").write_text("partial output")
+        return subprocess.CompletedProcess(argv, 4, "", "")
+
+    def next_step(_output):
+        pytest.fail("mapchain advanced using a cancelled worker's partial output")
+
+    monkeypatch.setattr(up, "_RUN_DIR", str(tmp_path))
+    monkeypatch.setattr(up, "_PLANNED", True)
+    monkeypatch.setattr(up, "_tasks", [])
+    monkeypatch.setattr(up, "_current", "idle")
+    monkeypatch.setattr(up, "_SESSION", None)
+    monkeypatch.setattr(up.subprocess, "run", run_worker)
+    with pytest.raises(RuntimeError, match="subagent cancelled"):
+        up.mapchain(["doc"], ("Verifier", "Review {item}"), next_step)
 
 
 def test_macljqctrl_import_does_not_crash():

@@ -11,10 +11,26 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from zero_agent.extensions.builtin.channels.common import snapshot_output_files
+
 
 def _channel_module(name: str, dependency: str):
     pytest.importorskip(dependency)
     return importlib.import_module(f"zero_agent.extensions.builtin.channels.providers.{name}")
+
+
+def test_only_single_link_workspace_files_are_captured_for_delivery(tmp_path):
+    owned = tmp_path / 'report.pdf'
+    owned.write_bytes(b'report')
+    (tmp_path / 'report-backup.pdf').hardlink_to(owned)
+    clean = tmp_path / 'summary.txt'
+    clean.write_bytes(b'summary')
+
+    files = snapshot_output_files('[FILE:report.pdf] [FILE:summary.txt]', tmp_path)
+    with files as paths:
+        assert [(Path(path).name, Path(path).read_bytes()) for path in paths] == [
+            ('summary.txt', b'summary'),
+        ]
 
 
 @pytest.mark.asyncio
@@ -171,7 +187,7 @@ async def test_qq_reports_invalid_upload_plan_instead_of_sending_empty_media(tmp
 
 
 @pytest.mark.asyncio
-async def test_telegram_resolves_and_sends_images_and_other_files(tmp_path, monkeypatch):
+async def test_telegram_resolves_and_sends_images_and_other_files(tmp_path):
     module = _channel_module("telegram_app", "telegram")
     image = tmp_path / "diagram.png"
     document = tmp_path / "report.pdf"
@@ -194,13 +210,11 @@ async def test_telegram_resolves_and_sends_images_and_other_files(tmp_path, monk
             self.notices.append(text)
 
     reply = Reply()
-    monkeypatch.setattr(
-        module, "runner", SimpleNamespace(config=SimpleNamespace(workspace_dir=str(tmp_path)))
+    files = snapshot_output_files(
+        "Saved image [FILE:diagram.png] and file [FILE:report.pdf]", tmp_path,
     )
-    assert module._files_from_text("Saved image [FILE:diagram.png] and file [FILE:report.pdf]") == [
-        str(image), str(document),
-    ]
-    await module._send_files(reply, [str(image), str(document)])
+    with files as paths:
+        await module._send_files(reply, paths)
 
     assert reply.photos == [("diagram.png", b"png")]
     assert reply.documents == [("report.pdf", b"pdf")]
@@ -250,18 +264,18 @@ async def test_wecom_resolves_and_uploads_generated_file(tmp_path):
         async def send_media_message(self, chat_id, media_type, media_id):
             sent.append((chat_id, media_type, media_id))
 
-    app = object.__new__(module.WeComApp)
-    app.runner = SimpleNamespace(config=SimpleNamespace(workspace_dir=str(tmp_path)))
+    app = module.WeComApp()
+    session = SimpleNamespace(workspace_dir=str(tmp_path))
     app.client = Client()
-    app.chat_frames = {}
     app.send_text = AsyncMock()
-    await app.send_done("chat", "Saved as [FILE:report.pdf]")
+    await app.send_done("chat", "Saved as [FILE:report.pdf]", session=session)
 
     assert uploads == [(b"pdf", "file", "report.pdf")]
     assert sent == [("chat", "file", "media-1")]
 
 
-def test_feishu_uploads_generated_images_and_documents(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_feishu_uploads_generated_images_and_documents(tmp_path, monkeypatch):
     module = _channel_module("feishu_app", "lark_oapi")
     image = tmp_path / "diagram.png"
     document = tmp_path / "report.pdf"
@@ -270,20 +284,20 @@ def test_feishu_uploads_generated_images_and_documents(tmp_path, monkeypatch):
     uploaded_images = []
     uploaded_files = []
     sent = []
-    monkeypatch.setattr(
-        module, "runner", SimpleNamespace(config=SimpleNamespace(workspace_dir=str(tmp_path)))
-    )
+    session = SimpleNamespace(workspace_dir=str(tmp_path))
     monkeypatch.setattr(module, "_upload_image_sync", lambda path: uploaded_images.append(Path(path).name) or "img-key")
     monkeypatch.setattr(module, "_upload_file_sync", lambda path: uploaded_files.append(Path(path).name) or "file-key")
     monkeypatch.setattr(module, "send_message", lambda *args, **kwargs: sent.append((args, kwargs)))
 
-    module._send_generated_files(
-        "open-id", "Saved image [FILE:diagram.png] and document [FILE:report.pdf]", "open_id"
+    app = module.FeishuApp(None, {})
+    await app.send_done(
+        "open-id", "Saved image [FILE:diagram.png] and document [FILE:report.pdf]",
+        session=session,
     )
 
     assert uploaded_images == ["diagram.png"]
     assert uploaded_files == ["report.pdf"]
-    assert sorted(item[1]["msg_type"] for item in sent) == ["file", "image"]
+    assert sorted(item[1]["msg_type"] for item in sent if "msg_type" in item[1]) == ["file", "image"]
 
 
 def test_feishu_empty_allow_list_is_not_public(monkeypatch):
@@ -318,10 +332,8 @@ async def test_discord_sends_generated_file_as_attachment(tmp_path):
 
     app = object.__new__(module.DiscordApp)
     app._channel_cache = {"ch:1": Channel()}
-    app._get_runner = lambda _chat_id: SimpleNamespace(
-        config=SimpleNamespace(workspace_dir=str(tmp_path))
-    )
-    await app.send_done("ch:1", "Report ready at [FILE:report.pdf]")
+    session = SimpleNamespace(workspace_dir=str(tmp_path))
+    await app.send_done("ch:1", "Report ready at [FILE:report.pdf]", session=session)
 
     assert sent[0][0].startswith("Report ready at")
     assert sent[1][0] is None

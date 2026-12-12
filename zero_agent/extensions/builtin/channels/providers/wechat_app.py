@@ -1,7 +1,7 @@
 """WeChat Bot 前端 for ZeroAgent.
 
 使用微信 iLink API (ilinkai.weixin.qq.com) — QR 码登录, AES 加密 CDN 上传/下载。
-适配 ZeroAgent 的 AgentRunner 接口。
+通过 SessionRouter 按微信账号和会话路由消息。
 
 Usage:
     python -m zero_agent.extensions.builtin.channels.providers.wechat_app
@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import os
 import queue
 import re
@@ -23,29 +22,30 @@ import tempfile
 import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import quote
 
 import requests
 
-_PROJECT_ROOT =os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))))
-_TEMP_DIR = os.path.join(_PROJECT_ROOT, "temp")
-
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
 from zero_agent.extensions.builtin.channels.config import ChannelConfigError
-from zero_agent.extensions.builtin.channels.common import load_keys
-from zero_agent.extensions.builtin.channels.common import channel_is_linked, public_access, require_runtime
+from zero_agent.extensions.builtin.channels.shared.session_router import ChannelSession, SessionRouter
 from zero_agent.extensions.builtin.channels.common import (
+    HELP_TEXT,
+    IMAGE_EXTS,
     PROMPT_CAPABILITY_FILE_DELIVERY,
-    resolve_output_files,
-    runner_workspace_dir,
-)
-from zero_agent.extensions.builtin.channels.common import terminal_notice
-from zero_agent.extensions.builtin.channels.common import (
+    channel_is_linked,
+    group_chats_allowed,
+    load_keys,
+    log_dir,
+    public_access,
+    require_runtime,
+    output_files,
     strip_files,
+    terminal_attachment_notice,
     terminal_output_text,
+    terminal_notice,
     terminal_reply_text,
 )
 
@@ -78,10 +78,6 @@ except ImportError:
     print("Warning: qrcode not installed. QR login images will not render as ASCII.")
     qrcode = None  # type: ignore
 
-# —— Agent setup ——
-za = None
-runner = None
-
 
 def _uin():
     return base64.b64encode(str(struct.unpack(">I", os.urandom(4))[0]).encode()).decode()
@@ -90,6 +86,33 @@ def _uin():
 class AuthExpired(Exception):
     """Bot token expired or invalid (errcode=-14)."""
     pass
+
+
+def _conversation(msg):
+    """Keep the room address distinct from the member authorized to act."""
+    sender = str(msg.get("from_user_id") or "").strip()
+    recipient = str(msg.get("to_user_id") or "").strip()
+    room = str(
+        msg.get("group_id") or msg.get("chatroom_id") or msg.get("room_id")
+        or msg.get("group_chat_id") or msg.get("group_user_id") or ""
+    ).strip()
+    if sender.endswith("@chatroom"):
+        room = sender
+    elif recipient.endswith("@chatroom"):
+        room = recipient
+    chat = str(msg.get("chat_id") or "").strip()
+    group = bool(
+        room or msg.get("is_group") or (chat and chat != sender)
+        or str(msg.get("chat_type") or "").lower() in {"group", "chatroom", "room", "2"}
+    )
+    if not group:
+        return sender, sender, False
+    room = room or chat
+    if sender == room:
+        sender = str(msg.get("sender_user_id") or msg.get("sender_id") or "").strip()
+    if not room or sender == room or sender.endswith("@chatroom"):
+        return "", "", True
+    return room, sender, True
 
 
 class WxBotClient:
@@ -424,12 +447,16 @@ class WxBotClient:
         while True:
             try:
                 for msg in self.get_updates(poll_timeout):
-                    mid = msg.get("message_id", 0)
-                    if not self.is_user_msg(msg) or mid in seen:
+                    if not self.is_user_msg(msg):
                         continue
-                    seen.add(mid)
-                    if len(seen) > 5000:
-                        seen = set(list(seen)[-2000:])
+                    mid = msg.get("message_id")
+                    if mid:
+                        key = (_conversation(msg), mid)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        if len(seen) > 5000:
+                            seen = set(list(seen)[-2000:])
                     try:
                         on_message(self, msg)
                     except Exception as e:
@@ -448,8 +475,8 @@ class WxBotClient:
 _MEDIA_KEYS = {"image_item": ".jpg", "video_item": ".mp4", "file_item": "", "voice_item": ".silk"}
 
 
-def _dl_media(items):
-    paths = []
+def _dl_media(items, session: ChannelSession):
+    paths, images = [], []
     for item in items:
         for key, ext in _MEDIA_KEYS.items():
             sub = item.get(key)
@@ -472,16 +499,26 @@ def _dl_media(items):
                 ).content
                 pt = AES.new(aes_key, AES.MODE_ECB).decrypt(ct)
                 pt = pt[:-pt[-1]]
-                fname = sub.get("file_name") or f"{uuid.uuid4().hex[:8]}{ext or '.bin'}"
-                p = os.path.join(_TEMP_DIR, fname)
-                with open(p, "wb") as f:
-                    f.write(pt)
-                paths.append(p)
-                print(f"[WX] media saved: {fname}", file=sys.__stdout__)
+                name = Path(str(sub.get("file_name") or "").replace("\\", "/")).name
+                name = re.sub(r"[\x00-\x1f:\[\]]", "_", name)
+                if name in {"", ".", ".."}:
+                    name = f"{uuid.uuid4().hex}{ext or '.bin'}"
+                path = Path(session.media_dir) / name
+                try:
+                    handle = path.open("xb")
+                except FileExistsError:
+                    path = path.with_name(f"{uuid.uuid4().hex}-{name}")
+                    handle = path.open("xb")
+                with handle:
+                    handle.write(pt)
+                paths.append(str(path))
+                if key == "image_item" or path.suffix.lower() in IMAGE_EXTS:
+                    images.append(str(path))
+                print(f"[WX] media saved: {path.name}", file=sys.__stdout__)
             except Exception as e:
                 print(f"[WX] media dl err ({key}): {e}", file=sys.__stdout__)
             break
-    return paths
+    return paths, images
 
 
 # —— 文本清理 ——
@@ -522,19 +559,40 @@ def _clean(t):
 
 
 # —— 消息处理 ——
-_task_aborted: dict = {}
-
-
-def on_message(bot: WxBotClient, msg):
+def on_message(bot: WxBotClient, msg, *, router: SessionRouter):
     if not channel_is_linked("wechat"):
         return
-    text = bot.extract_text(msg).strip()
-    uid = msg.get("from_user_id", "")
-    if not public_access(ALLOWED) and uid not in ALLOWED:
-        print(f"[WX] unauthorized: {uid}", file=sys.__stdout__)
+    chat_id, actor_id, group = _conversation(msg)
+    if not actor_id or (group and not group_chats_allowed()):
         return
+    if not public_access(ALLOWED) and actor_id not in ALLOWED:
+        print(f"[WX] unauthorized: {actor_id}", file=sys.__stdout__)
+        return
+    session = router.bind(
+        chat_id, actor_id, group=group, message_id=str(msg.get("message_id") or ""),
+    )
+    text = bot.extract_text(msg).strip()
     ctx = msg.get("context_token", "")
-    media_paths = _dl_media(msg.get("item_list", []))
+    command = text.split(maxsplit=1)[0].lower() if text.startswith("/") else ""
+    if command == "/btw":
+        answer = session.prepare_command(text)
+
+        def answer_side_question():
+            try:
+                reply = answer() if callable(answer) else answer
+                if reply:
+                    bot.send_text(chat_id, reply, context_token=ctx)
+            except Exception as exc:
+                print(f"[WX] side question failed: {exc}", file=sys.__stdout__)
+
+        threading.Thread(target=answer_side_question, daemon=True).start()
+        return
+    if command and command not in {"/reply", "/review"}:
+        reply = HELP_TEXT if command == "/help" else session.command(text)
+        if reply:
+            bot.send_text(chat_id, reply, context_token=ctx)
+        return
+    media_paths, image_paths = _dl_media(msg.get("item_list", []), session)
     if not text and not media_paths:
         return
     if media_paths:
@@ -543,56 +601,44 @@ def on_message(bot: WxBotClient, msg):
         )
     print(f"[WX] 收到: {text[:80]}", file=sys.__stdout__)
 
-    if text in ("/stop", "/abort"):
-        runner.abort()
-        _task_aborted[uid] = True
-        print(f"[WX] /stop set _task_aborted[{uid}]", file=sys.__stdout__)
-        return
-    if text.startswith("/llm"):
-        args = text.split()
-        if len(args) > 1:
-            try:
-                n = int(args[1])
-                runner.next_llm(n)
-                bot.send_text(uid, f"切换到 [{runner.llm_no}] {runner.get_llm_name()}", context_token=ctx)
-            except (ValueError, IndexError):
-                bot.send_text(uid, f"用法: /llm <0-{len(runner.list_llms()) - 1}>", context_token=ctx)
-        else:
-            lines = [
-                f"{'→' if cur else '  '} [{i}] {name}"
-                for i, name, cur in runner.list_llms()
-            ]
-            bot.send_text(uid, "LLMs:\n" + "\n".join(lines), context_token=ctx)
-        return
+    # Submit in receive order so a subsequent /stop sees this request.
+    options = {}
+    if image_paths:
+        options["images"] = image_paths
+    if media_paths:
+        options["exclude_outputs"] = media_paths
+    dq = session.put_task(
+        text,
+        source="wechat",
+        prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
+        **options,
+    )
 
     def _handle():
-        dq = runner.put_task(
-            text,
-            source="wechat",
-            prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-        )
         _typing_stop = threading.Event()
 
         def _keep_typing():
-            ticket = bot.get_typing_ticket(uid, ctx)
+            try:
+                ticket = bot.get_typing_ticket(chat_id, ctx)
+            except requests.RequestException:
+                return
             if not ticket:
                 return
             while not _typing_stop.is_set():
                 try:
-                    bot.send_typing(uid, ticket)
+                    bot.send_typing(chat_id, ticket)
                 except Exception:
                     pass
                 _typing_stop.wait(2.0)
 
         threading.Thread(target=_keep_typing, daemon=True).start()
-        result = ""
         terminal = None
 
         def _wx_send(text):
             s = text.strip()
             t0 = time.time()
             try:
-                bot.send_text(uid, s, context_token=ctx)
+                bot.send_text(chat_id, s, context_token=ctx)
                 print(f"[WX] send ok len={len(s)} dt={time.time() - t0:.1f}s", file=sys.__stdout__)
                 return True
             except Exception as e:
@@ -605,20 +651,19 @@ def on_message(bot: WxBotClient, msg):
         try:
             while True:
                 item = dq.get(timeout=300)
-                if item.get("type") == "chunk":
-                    continue
                 if item.get("type") == "terminal":
                     terminal = item
-                    result = terminal_output_text(item)
                     break
         except queue.Empty:
+            session.abort()
             terminal = {
                 "type": "terminal",
                 "status": "failed",
                 "reason": "timeout",
                 "text": "",
             }
-        _typing_stop.set()
+        finally:
+            _typing_stop.set()
 
         status = terminal.get("status") if terminal else "failed"
         if status == "completed":
@@ -632,37 +677,29 @@ def on_message(bot: WxBotClient, msg):
             final_text = terminal_notice(terminal or {})
         if final_text:
             _wx_send(final_text[-3000:])
-        _task_aborted.pop(uid, None)
-        files = resolve_output_files(
-            result,
-            workspace_dir=runner_workspace_dir(runner),
-            fallback_dirs=(_TEMP_DIR, MEDIA_DIR),
-        ) if status == "completed" else []
-        input_media = {os.path.realpath(path) for path in media_paths}
-        for fpath in files:
-            if os.path.realpath(fpath) in input_media:
-                continue
-            try:
-                ext = os.path.splitext(fpath)[1].lower()
-                sender = (
-                    bot.send_video if ext in {".mp4", ".mov", ".m4v", ".webm"}
-                    else bot.send_image if ext in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
-                    else bot.send_file
-                )
-                sender(uid, fpath, context_token=ctx)
-                print(f"[WX] sent media: {fpath}", file=sys.__stdout__)
-            except Exception as e:
-                print(f"[WX] send media err: {e}", file=sys.__stdout__)
-                _wx_send(f"⚠️ 文件发送失败: {os.path.basename(fpath)}")
+        if notice := terminal_attachment_notice(terminal or {}):
+            _wx_send(notice)
+        if status == "completed":
+            with output_files("", session, terminal.get("files", ())) as attachments:
+                for path in attachments:
+                    try:
+                        ext = os.path.splitext(path)[1].lower()
+                        sender = (
+                            bot.send_video if ext in {".mp4", ".mov", ".m4v", ".webm"}
+                            else bot.send_image if ext in IMAGE_EXTS
+                            else bot.send_file
+                        )
+                        sender(chat_id, path, context_token=ctx)
+                        print(f"[WX] sent media: {os.path.basename(path)}", file=sys.__stdout__)
+                    except Exception as e:
+                        print(f"[WX] send media err: {e}", file=sys.__stdout__)
+                        _wx_send(f"⚠️ 文件发送失败: {os.path.basename(path)}")
 
     threading.Thread(target=_handle, daemon=True).start()
 
 
 # —— 主入口 ——
 if __name__ == "__main__":
-    za = ZeroAgent()
-    runner = AgentRunner(za)
-    runner.verbose = False
     _do_relogin = "--relogin" in sys.argv
     interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
     try:
@@ -671,8 +708,9 @@ if __name__ == "__main__":
     except OSError:
         print("[WeChat] Another instance running, exiting.")
         sys.exit(1)
+    os.makedirs(log_dir(), exist_ok=True)
     _logf = open(
-        os.path.join(_PROJECT_ROOT, "temp", "wechatapp.log"),
+        os.path.join(log_dir(), "wechatapp.log"),
         "a", encoding="utf-8", buffering=1,
     )
     sys.stdout = sys.stderr = _logf
@@ -687,7 +725,6 @@ if __name__ == "__main__":
         for x in _KEYS.get("wechat_allowed_users", [])
         if str(x).strip()
     }
-    require_runtime(runner, "WeChat", wechat_allowed_users=ALLOWED)
     bot = WxBotClient()
     if _do_relogin or not bot.token:
         if not interactive:
@@ -701,9 +738,13 @@ if __name__ == "__main__":
             bot.login_qr()
         finally:
             sys.stdout = sys.stderr = _logf
+    router = SessionRouter("wechat", bot.bot_id or None)
+    require_runtime(router, "WeChat", wechat_allowed_users=ALLOWED)
     print(f"WeChat Bot 已启动 (bot_id={bot.bot_id})", file=sys.__stdout__)
     try:
-        bot.run_loop(on_message)
+        bot.run_loop(partial(on_message, router=router))
     except AuthExpired:
         print("[Bot] token expired, exit.", file=sys.__stdout__)
         sys.exit(2)
+    finally:
+        router.close()

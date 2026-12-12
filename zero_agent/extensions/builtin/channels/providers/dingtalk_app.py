@@ -1,6 +1,6 @@
 """DingTalk (钉钉) Bot 前端 for ZeroAgent.
 
-使用 dingtalk_stream SDK (WebSocket 长连接)。适配 ZeroAgent 的 AgentRunner 接口。
+使用 dingtalk_stream SDK (WebSocket 长连接)，按会话路由消息。
 支持文本消息、语音识别、OAuth2 token 自动刷新、markdown 批量发送。
 
 Usage:
@@ -17,8 +17,6 @@ import time
 
 import requests
 
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
 from zero_agent.extensions.builtin.channels.common import (
     AgentBotMixin,
     channel_is_linked,
@@ -31,6 +29,7 @@ from zero_agent.extensions.builtin.channels.common import (
     split_text,
     IMAGE_EXTS,
 )
+from zero_agent.extensions.builtin.channels.shared.session_router import SessionRouter
 
 try:
     from dingtalk_stream import AckMessage, CallbackHandler, Credential, DingTalkStreamClient
@@ -41,14 +40,9 @@ except ImportError:
 
 _KEYS = load_keys()
 
-za = ZeroAgent()
-runner = AgentRunner(za)
-runner.verbose = False
-
 CLIENT_ID = str(_KEYS.get("dingtalk_client_id", "") or "").strip()
 CLIENT_SECRET = str(_KEYS.get("dingtalk_client_secret", "") or "").strip()
 ALLOWED = {str(x).strip() for x in _KEYS.get("dingtalk_allowed_users", []) if str(x).strip()}
-USER_TASKS: dict = {}
 
 
 class _DingTalkHandler(CallbackHandler):
@@ -96,13 +90,14 @@ class _DingTalkHandler(CallbackHandler):
             sender_id = str(
                 getattr(chatbot_msg, "sender_staff_id", None)
                 or getattr(chatbot_msg, "sender_id", None)
-                or "unknown"
+                or ""
             )
             sender_name = getattr(chatbot_msg, "sender_nick", None) or "Unknown"
             await self.app.on_message(
                 text, sender_id, sender_name,
                 message.data.get("conversationType"),
                 message.data.get("conversationId") or message.data.get("openConversationId"),
+                message_id=message.data.get("msgId"),
             )
         except Exception as e:
             print(f"[DingTalk] callback error: {e}")
@@ -127,8 +122,7 @@ class DingTalkApp(AgentBotMixin):
     split_limit = 1800
 
     def __init__(self):
-        """初始化 DingTalkApp, 复用全局 runner 和 USER_TASKS."""
-        super().__init__(runner, USER_TASKS)
+        super().__init__(SessionRouter(self.source, CLIENT_ID or None), {})
         self.client = None
         self.access_token = None
         self.token_expiry = 0
@@ -285,7 +279,7 @@ class DingTalkApp(AgentBotMixin):
             await self.send_text(chat_id, f"⚠️ 文件发送失败: {os.path.basename(file_path)}")
 
     async def on_message(self, content, sender_id, sender_name,
-                         conversation_type=None, conversation_id=None):
+                         conversation_type=None, conversation_id=None, *, message_id=None):
         """处理收到的消息.
 
         执行权限检查后, 将消息路由到 handle_command (斜杠命令)
@@ -297,26 +291,33 @@ class DingTalkApp(AgentBotMixin):
             sender_name: 发送者昵称.
             conversation_type: 会话类型 ("2" 为群聊).
             conversation_id: 会话 ID.
+            message_id: 钉钉原始消息 ID.
         """
         if not channel_is_linked(self.source):
             return
         try:
-            if not content:
+            sender_id = str(sender_id or "").strip()
+            conversation_id = str(conversation_id or "").strip()
+            if not content or not sender_id:
                 return
             # 访问控制
             if not public_access(ALLOWED) and sender_id not in ALLOWED:
                 print(f"[DingTalk] unauthorized user: {sender_id}")
                 return
-            # 群聊使用 group: 前缀区分会话类型
-            is_group = conversation_type == "2" and conversation_id
-            if is_group and not group_chats_allowed():
+            is_group = str(conversation_type) == "2"
+            if is_group and (not conversation_id or not group_chats_allowed()):
                 return
+            session = self.router.bind(
+                conversation_id or sender_id, sender_id, group=is_group,
+                message_id=str(message_id or ""),
+            )
+            # Only the outbound API uses a prefixed address or a staff ID.
             chat_id = f"group:{conversation_id}" if is_group else sender_id
             print(f"[DingTalk] message from {sender_name} ({sender_id}): {content}")
             if content.startswith("/"):
-                return await self.handle_command(chat_id, content)
+                return await self.handle_command(chat_id, content, session=session)
             # 后台执行 agent 任务, 不阻塞消息回调
-            task = asyncio.create_task(self.run_agent(chat_id, content))
+            task = asyncio.create_task(self.run_agent(chat_id, content, session=session))
             self.background_tasks.add(task)
             task.add_done_callback(self.background_tasks.discard)
         except Exception:
@@ -350,8 +351,9 @@ class DingTalkApp(AgentBotMixin):
 
 if __name__ == "__main__":
     _LOCK_SOCK = ensure_single_instance(19530, "DingTalk")
-    require_runtime(runner, "DingTalk",
+    app = DingTalkApp()
+    require_runtime(app.router, "DingTalk",
                     dingtalk_client_id=CLIENT_ID, dingtalk_client_secret=CLIENT_SECRET,
                     dingtalk_allowed_users=ALLOWED)
     redirect_log("dingtalkapp.log", "DingTalk", ALLOWED)
-    asyncio.run(DingTalkApp().start())
+    asyncio.run(app.start())

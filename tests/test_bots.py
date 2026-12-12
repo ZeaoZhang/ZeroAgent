@@ -55,6 +55,10 @@ from zero_agent.extensions.builtin.channels.shared.export_cmd import (
 
 # —— common.py ——
 
+def _dm_router(session):
+    return SimpleNamespace(bind=lambda chat_id, actor_id: session)
+
+
 class TestCommonHelpers:
     def test_clean_reply_removes_tags(self):
         text = "<thinking>hidden</thinking> visible <tool_use>x</tool_use>"
@@ -84,7 +88,7 @@ class TestCommonHelpers:
             source = "test"
 
             def __init__(self):
-                super().__init__(SimpleNamespace(config=SimpleNamespace(workspace_dir=str(tmp_path))), {})
+                super().__init__(_dm_router(SimpleNamespace(workspace_dir=str(tmp_path))), {})
                 self.texts = []
                 self.files = []
 
@@ -112,7 +116,7 @@ class TestCommonHelpers:
             source = "test"
 
             def __init__(self):
-                super().__init__(SimpleNamespace(config=SimpleNamespace(workspace_dir=str(tmp_path))), {})
+                super().__init__(_dm_router(SimpleNamespace(workspace_dir=str(tmp_path))), {})
                 self.files = []
 
             async def send_text(self, _chat_id, _content, **_ctx):
@@ -174,6 +178,7 @@ class TestCommonHelpers:
         terminal = {
             "type": "terminal",
             "status": "waiting",
+            "wait_id": "w-123",
             "reason": "human_intervention",
             "text": "",
             "data": {
@@ -193,6 +198,7 @@ class TestCommonHelpers:
         notice = terminal_notice(terminal)
         assert "继续吗" in notice
         assert "继续" in notice
+        assert "/reply w-123" in notice
         assert "完成" not in notice
 
 
@@ -208,7 +214,7 @@ class TestCommonHelpers:
         ],
     )
     async def test_agent_mixin_consumes_terminal_statuses(self, status, expected):
-        class FakeRunner:
+        class FakeSession:
             is_running = False
 
             def put_task(self, *_args, **_kwargs):
@@ -224,7 +230,7 @@ class TestCommonHelpers:
 
         class Bot(AgentBotMixin):
             def __init__(self):
-                super().__init__(FakeRunner(), {})
+                super().__init__(_dm_router(FakeSession()), {})
                 self.sent = []
 
             async def send_text(self, _chat_id, content, **_ctx):
@@ -237,8 +243,9 @@ class TestCommonHelpers:
         assert "任务完成" not in bot.sent[-1]
 
     @pytest.mark.asyncio
-    async def test_agent_mixin_completed_uses_final_text(self):
-        class FakeRunner:
+    async def test_agent_mixin_completed_uses_final_text(self, tmp_path):
+        class FakeSession:
+            workspace_dir = str(tmp_path)
             is_running = False
 
             def put_task(self, *_args, **_kwargs):
@@ -253,7 +260,7 @@ class TestCommonHelpers:
 
         class Bot(AgentBotMixin):
             def __init__(self):
-                super().__init__(FakeRunner(), {})
+                super().__init__(_dm_router(FakeSession()), {})
                 self.sent = []
 
             async def send_text(self, _chat_id, content, **_ctx):

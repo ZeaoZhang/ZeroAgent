@@ -405,6 +405,9 @@ def _stage_build_tree(destination: Path) -> Path:
 
 def test_wheel_contains_runtime_modules_and_vendor_assets(tmp_path) -> None:
     """The built wheel must import cleanly, not just install its modules."""
+    from email.parser import BytesParser
+    from packaging.requirements import Requirement
+
     import subprocess
     import sys
     import zipfile
@@ -461,6 +464,10 @@ def test_wheel_contains_runtime_modules_and_vendor_assets(tmp_path) -> None:
 
     with zipfile.ZipFile(wheels[0]) as archive:
         names = set(archive.namelist())
+        metadata_name = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = BytesParser().parsebytes(archive.read(metadata_name)).get_all("Requires-Dist")
+        # Older launchers install the base wheel alongside aiohttp, without [ui].
+        assert any(req.name == "psutil" and req.marker is None for req in map(Requirement, requirements))
 
     for expected in (
         "zero_agent/extensions/builtin/channels/shared/continue_cmd.py",
@@ -468,6 +475,18 @@ def test_wheel_contains_runtime_modules_and_vendor_assets(tmp_path) -> None:
         "zero_agent/frontends/desktop/static/vendor/katex/katex.min.js",
         "zero_agent/assets/user_profile.md",
         "zero_agent/memory/preferences.py",
+        "zero_agent/memory/commands.py",
+        "zero_agent/runners/management.py",
+        "zero_agent/utils/doctor.py",
+        "zero_agent/utils/service.py",
+        "zero_agent/utils/backup.py",
+        "zero_agent/utils/upgrade.py",
+        "zero_agent/evaluation/improve.py",
+        "zero_agent/extensions/skill_manager.py",
+        "zero_agent/extensions/builtin/mcp_http.py",
+        "zero_agent/extensions/builtin/mcp_oauth.py",
+        "zero_agent/extensions/builtin/mcp_commands.py",
+        "zero_agent/frontends/commands/workbench.py",
         "zero_agent/evaluation/personal_work.py",
         "zero_agent/assets/evaluation/personal_work_cases.json",
         "zero_agent/release/__main__.py",

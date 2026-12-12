@@ -191,7 +191,7 @@ class AgentRunner:
                 break
     """
 
-    def __init__(self, agent: ZeroAgent) -> None:
+    def __init__(self, agent: ZeroAgent, *, shared_commands: bool = True) -> None:
         self._agent = agent
         self._task_queue: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
@@ -201,7 +201,8 @@ class AgentRunner:
         self._cancel_event = threading.Event()
         self.inc_out = False
         self.no_print = False
-        self._configure_shared_session_commands()
+        if shared_commands:
+            self._configure_shared_session_commands()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._agent, name)
@@ -706,68 +707,89 @@ class AgentRunner:
                     continue
                 self._running = True
 
-            full_resp = ""
-            curr_turn = 0
+            try:
+                display_queue.put(self.execute_task(
+                    query, display_queue, source=source, images=task.get("images"),
+                    task_mode=task_mode, plan_path=plan_path,
+                    prompt_capabilities=prompt_capabilities, cancel_event=self._cancel_event,
+                ))
+            finally:
+                with self._lock:
+                    self._running = False
+                self._cancel_event.clear()
+                self._task_queue.task_done()
 
-            def on_chunk(chunk: Any) -> None:
-                nonlocal full_resp, curr_turn
-                if isinstance(chunk, dict) and "turn" in chunk:
-                    curr_turn = int(chunk["turn"])
-                    return
-                chunk_str = str(chunk)
+    def execute_task(
+        self, query: str, output: queue.Queue | None, *, source: str,
+        cancel_event: threading.Event, images: Optional[list] = None,
+        task_mode: TaskMode = TaskMode.OPEN, plan_path: Optional[str] = None,
+        prompt_capabilities: tuple[str, ...] = (),
+        before_run: Callable[[], TerminalEvent | None] | None = None,
+        on_activity: Callable[[], None] | None = None,
+    ) -> dict:
+        """Run one claimed task. A missing output queue requests terminal-only delivery."""
+        chunks: list[str] | None = [] if output is None or self.inc_out else None
+        full_resp = ""
+        curr_turn = 0
+
+        def on_chunk(chunk: Any) -> None:
+            nonlocal full_resp, curr_turn
+            if on_activity is not None:
+                on_activity()
+            if isinstance(chunk, dict) and "turn" in chunk:
+                curr_turn = int(chunk["turn"])
+                return
+            chunk_str = str(chunk)
+            if chunks is not None:
+                chunks.append(chunk_str)
+            else:
                 full_resp += chunk_str
-                display_queue.put({
+            if output is not None:
+                output.put({
                     "type": "chunk",
                     "text": chunk_str if self.inc_out else full_resp,
                     "source": source,
                     "turn": curr_turn,
                 })
 
-            try:
-                try:
-                    run_kwargs = {
-                        "initial_mode": task_mode,
-                        "plan_path": plan_path,
-                    }
-                    initial_user_content = build_initial_user_content(
-                        query, task.get("images") or [],
-                    )
-                    if initial_user_content:
-                        run_kwargs["initial_user_content"] = initial_user_content
-                    if prompt_capabilities:
-                        run_kwargs["prompt_capabilities"] = prompt_capabilities
-                    gen = self._agent.run(query, **run_kwargs)
-                except Exception as exc:
-                    terminal = TerminalEvent(
-                        status=TerminalStatus.FAILED,
-                        reason=type(exc).__name__,
-                        text=str(exc),
-                    )
-                else:
-                    terminal = _consume_agent_run(
-                        gen,
-                        on_chunk,
-                        cancel_event=self._cancel_event,
-                    )
-                terminal_text = full_resp or terminal.text
-                if (
-                    terminal.status is TerminalStatus.COMPLETED
-                    and terminal.reason == "completion_certificate"
-                    and terminal.text
-                    and not self.verbose
-                ):
-                    terminal_text = terminal.text
-                terminal = replace(
-                    terminal,
-                    text=terminal_text,
-                    source=source,
-                    turn=terminal.turn or curr_turn,
-                )
-                terminal_item = terminal.to_dict()
-                terminal_item["summary"] = _channel_summary(full_resp)
-                display_queue.put(terminal_item)
-            finally:
-                with self._lock:
-                    self._running = False
-                self._cancel_event.clear()
-                self._task_queue.task_done()
+        try:
+            run_kwargs = {"initial_mode": task_mode, "plan_path": plan_path}
+            initial_user_content = build_initial_user_content(query, images or [])
+            if initial_user_content:
+                run_kwargs["initial_user_content"] = initial_user_content
+            if prompt_capabilities:
+                run_kwargs["prompt_capabilities"] = prompt_capabilities
+            gen = self._agent.run(query, **run_kwargs)
+            # Channel input validation runs while constructing the generator.
+            # A continuation is claimed only after that preparation succeeds.
+            rejected = before_run() if before_run is not None else None
+        except Exception as exc:
+            terminal = TerminalEvent(
+                status=TerminalStatus.FAILED,
+                reason=type(exc).__name__,
+                text=str(exc),
+            )
+        else:
+            if rejected is not None:
+                gen.close()
+                terminal = rejected
+            else:
+                terminal = _consume_agent_run(gen, on_chunk, cancel_event=cancel_event)
+        if chunks:
+            full_resp = "".join(chunks)
+        if output is None:
+            terminal_text = terminal.text or full_resp
+        else:
+            terminal_text = full_resp or terminal.text
+        if (
+            terminal.status is TerminalStatus.COMPLETED
+            and terminal.reason == "completion_certificate"
+            and terminal.text
+            and not self.verbose
+        ):
+            terminal_text = terminal.text
+        item = replace(
+            terminal, text=terminal_text, source=source, turn=terminal.turn or curr_turn,
+        ).to_dict()
+        item["summary"] = _channel_summary(full_resp)
+        return item

@@ -264,6 +264,7 @@ class CandidateStore:
         *,
         home: Optional[Path | str] = None,
         root: Optional[Path | str] = None,
+        memory_dir: Optional[Path | str] = None,
         replay_config: Optional[Path | str] = None,
     ) -> "CandidateStore":
         """Build a store from ``config.yaml`` without importing a full agent."""
@@ -285,15 +286,15 @@ class CandidateStore:
         extensions_home_path = Path(str(extensions_home)).expanduser()
         if not extensions_home_path.is_absolute():
             extensions_home_path = base / extensions_home_path
-        memory_dir = Path(str(data.get("memory_dir") or "./memory")).expanduser()
-        if not memory_dir.is_absolute():
-            memory_dir = base / memory_dir
+        memory_path = Path(memory_dir or data.get("memory_dir") or "./memory").expanduser()
+        if not memory_path.is_absolute():
+            memory_path = base / memory_path
         return cls(
             root=root,
             home=extensions_home_path,
             project_root_path=base,
             extensions_home=extensions_home_path,
-            memory_dir=memory_dir,
+            memory_dir=memory_path,
             config_path=path,
             replay_config=replay_config,
         )

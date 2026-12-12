@@ -1025,9 +1025,18 @@ def test_record_usage_tracks_full_last_prompt_tokens() -> None:
         cache_creation_input_tokens=5000,
     ))
     assert session.usage_stats["last_prompt_tokens"] == 5100
+    session._record_usage({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800}})
+    assert session.usage_stats["last_prompt_tokens"] == 1000
+    session._record_usage({"input_tokens": 20, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 10})
+    assert session.usage_stats["last_prompt_tokens"] == 110
+    assert session.usage_stats["total_input_tokens"] == 6410
+    assert session.usage_stats["total_cache_miss_tokens"] == 20 + 20 + 5020 + 200 + 30
 
     session._record_usage(None, streamed_text="hello")
-    assert session.usage_stats["last_prompt_tokens"] == 5100
+    assert session.usage_stats["last_prompt_tokens"] == 0
+    assert session.usage_stats["cache_metrics_available"] is False
+    session._record_usage({"prompt_tokens": 100, "prompt_cache_hit_tokens": 80})
+    assert session.usage_stats["cache_metrics_available"] is False
 
 
 def test_usage_counter_migration_preserves_last_prompt_tokens() -> None:

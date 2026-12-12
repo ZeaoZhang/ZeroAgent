@@ -11,18 +11,16 @@ MemoryManager: 管理文件式分层记忆（L0-L4），提供系统提示词增
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import shutil
 import sqlite3
-import tempfile
 import threading
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional
+from typing import Callable, Iterable, Optional
 
 from zero_agent.core.exceptions import ConfigError
+from zero_agent.memory import journal
 from zero_agent.memory.preferences import (
     Preference,
     PreferenceConflict,
@@ -100,17 +98,11 @@ class ProfileConflict(ValueError):
         )
 
 
-try:  # POSIX advisory lock; Windows falls back to the in-process RLock.
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - exercised only on Windows
-    _fcntl = None  # type: ignore[assignment]
-
-
 class MemoryManager:
     """记忆系统管理器.
 
     管理文件式分层记忆目录，提供初始化、系统提示词增强等功能。
-    不参与记忆内容的实际读写——这些由 LLM 通过 file_read/file_patch 工具完成。
+    管理画像、作用域偏好和 L1/L2 文件变更，SOP 仍由单独的发布流程管理。
 
     Attributes:
         memory_dir: 记忆文件存储目录的绝对路径.
@@ -134,9 +126,7 @@ class MemoryManager:
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.language = "en" if language == "en" else "zh"
         self._preferences = PreferenceStore(self.preferences_path)
-        self._profile_lock_guard = threading.RLock()
-        self._profile_lock_depth = 0
-        self._profile_lock_fd: int | None = None
+        self._profile_write = threading.local()
 
     def init_memory(self) -> None:
         """初始化记忆目录和默认文件.
@@ -147,68 +137,41 @@ class MemoryManager:
         """
         os.makedirs(self.memory_dir, exist_ok=True)
 
-        # L2: 验证事实存储
-        l2_path = os.path.join(self.memory_dir, "global_mem.txt")
-        if not os.path.exists(l2_path):
-            with open(l2_path, "w", encoding="utf-8") as f:
-                f.write("# [Global Memory - L2]\n")
-
-        # L1: 极简索引
-        l1_path = os.path.join(self.memory_dir, "global_mem_insight.txt")
-        if not os.path.exists(l1_path):
-            template = _asset_text(
-                f"global_mem_insight_template{self._lang_suffix()}.txt"
-            )
-            with open(l1_path, "w", encoding="utf-8") as f:
-                f.write(template)
-
-        # 用户画像：注入系统提示词的长期偏好/关系/承诺
-        if not os.path.exists(self.profile_path):
-            with open(self.profile_path, "w", encoding="utf-8") as f:
-                f.write(_asset_text("user_profile.md"))
+        # Seed only absent files. First observation of an existing user file
+        # is a baseline, not an edit or permission to replace it.
+        with self._preferences.file_transaction() as db:
+            for name in journal.FILES:
+                path = Path(self.memory_dir) / name
+                try:
+                    text = journal.read_file(path)
+                except (ValueError, OSError):
+                    continue
+                if text is None:
+                    if name == "global_mem.txt":
+                        text = "# [Global Memory - L2]\n"
+                    elif name == "global_mem_insight.txt":
+                        text = _asset_text(f"global_mem_insight_template{self._lang_suffix()}.txt")
+                    else:
+                        text = _asset_text(name)
+                    try:
+                        journal.seed(db, path, text)
+                    except FileExistsError:
+                        pass  # An editor created it after the initial read.
+                    try:
+                        text = journal.read_file(path)
+                    except (ValueError, OSError):
+                        continue
+                journal.observe(db, name, text)
 
         # L4: 历史会话存档目录
         l4_dir = os.path.join(self.memory_dir, "L4_raw_sessions")
         os.makedirs(l4_dir, exist_ok=True)
-        self._preferences.ensure_schema()
         self._seed_sops()
 
     @property
     def preferences_path(self) -> str:
         """作用域偏好规则数据库路径."""
         return os.path.join(self.memory_dir, "preferences.db")
-
-    @property
-    def _profile_lock_path(self) -> str:
-        return os.path.join(self.memory_dir, ".user_profile.lock")
-
-    @contextmanager
-    def _profile_lock(self) -> Iterator[None]:
-        """Serialize profile read-modify-write across threads and processes."""
-        with self._profile_lock_guard:
-            if self._profile_lock_depth == 0:
-                os.makedirs(self.memory_dir, exist_ok=True)
-                fd = os.open(self._profile_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(fd, _fcntl.LOCK_EX)
-                except BaseException:
-                    os.close(fd)
-                    raise
-                self._profile_lock_fd = fd
-            self._profile_lock_depth += 1
-            try:
-                yield
-            finally:
-                self._profile_lock_depth -= 1
-                if self._profile_lock_depth == 0 and self._profile_lock_fd is not None:
-                    fd = self._profile_lock_fd
-                    self._profile_lock_fd = None
-                    if _fcntl is not None:
-                        with contextlib.suppress(OSError):
-                            _fcntl.flock(fd, _fcntl.LOCK_UN)
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
 
     @property
     def profile_path(self) -> str:
@@ -223,19 +186,19 @@ class MemoryManager:
         except OSError:
             return ""
 
-    def profile_revision(self) -> str:
-        """Opaque revision of the legacy profile text.
+    def read_profile_snapshot(self) -> tuple[str, str]:
+        """Return the exact UTF-8 profile text and the revision for those bytes."""
+        with self._preferences.file_transaction() as db:
+            text = journal.read_file(Path(self.profile_path))
+            return text or "", journal.profile_revision(db, text)
 
-        The monotonic sequence part detects a delete-then-recreate even when
-        the restored text is byte-identical; the content hash also catches
-        edits made outside this manager.
-        """
-        sequence = self._preferences.read_counter("profile_seq")
-        digest = _file_sha256(Path(self.profile_path))
-        return f"{sequence}:{digest}"
+    def profile_revision(self) -> str:
+        """Return the revision used for compare-and-swap profile writes."""
+        return self.read_profile_snapshot()[1]
 
     def save_user_profile(
         self, text: str, expected_revision: str | None = None,
+        *, source: str = "desktop", task_id: str = "",
     ) -> str:
         """Write the profile, refusing to clobber a newer revision.
 
@@ -253,28 +216,42 @@ class MemoryManager:
             ProfileConflict: 文件在读取后已被其他写入者修改.
         """
         _validate_profile_text(text)
-        with self._profile_lock():
+        with self._preferences.file_transaction() as db:
+            edit = journal.FileEdit(db, Path(self.profile_path), source, task_id)
             if expected_revision is not None:
-                current = self.profile_revision()
+                current = edit.profile_revision()
                 if expected_revision != current:
                     raise ProfileConflict(expected_revision, current)
-            # Nested acquisition is re-entrant; this also keeps the test
-            # guard on write_user_profile effective for every write path.
-            self.write_user_profile(text)
-            return self.profile_revision()
+            self._apply(edit, text)
+            return edit.profile_revision()
 
-    def mutate_user_profile(self, mutator: Callable[[str], str]) -> str:
+    def mutate_user_profile(
+        self, mutator: Callable[[str], str], *, source: str = "user", task_id: str = "",
+    ) -> str:
         """Atomically apply a text transform under the profile lock.
 
         Used by the agent tool for legacy add/remove so two concurrent edits
         cannot overwrite each other with a stale full-text copy.
         """
-        with self._profile_lock():
-            current = self.read_user_profile()
-            updated = mutator(current)
-            if updated != current:
-                self.write_user_profile(updated)
+        with self._preferences.file_transaction() as db:
+            edit = journal.FileEdit(db, Path(self.profile_path), source, task_id)
+            updated = mutator(edit.text or "")
+            self._apply(edit, updated)
             return updated
+
+    def _apply(self, edit: journal.FileEdit, text: str) -> None:
+        if not isinstance(text, str):
+            raise ValueError("memory text must be a string")
+        if edit.path.name != journal.PROFILE:
+            edit.write(text)
+            return
+        # Keep the guarded public profile writer as the single write boundary
+        # without taking a second SQLite writer lock in the nested call.
+        self._profile_write.edit = edit
+        try:
+            self.write_user_profile(text)
+        finally:
+            del self._profile_write.edit
 
     def write_user_profile(self, text: str) -> None:
         """原子写入用户画像，并做基本安全检查.
@@ -286,27 +263,89 @@ class MemoryManager:
             ValueError: 非字符串、含 NUL 或超过 32 KiB.
         """
         _validate_profile_text(text)
-        with self._profile_lock():
-            os.makedirs(self.memory_dir, exist_ok=True)
-            # Unique temp name: the agent tool and the desktop save path can
-            # write concurrently, and a shared "<profile>.tmp" truncates the
-            # other writer.
-            fd, tmp = tempfile.mkstemp(
-                prefix=".user_profile.", suffix=".tmp", dir=self.memory_dir,
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, self.profile_path)
-            except BaseException:
+        active = getattr(self._profile_write, "edit", None)
+        if active is not None:
+            active.write(text)
+            return
+        with self._preferences.file_transaction() as db:
+            journal.FileEdit(db, Path(self.profile_path), "user", "").write(text)
+
+    def edit_from_tool(
+        self, name: str, transform: Callable[[str | None], str], *, tool: str, task_id: str,
+    ) -> None:
+        """Apply one agent file operation against the current locked snapshot."""
+        if name not in journal.FILES:
+            raise ValueError("not an editable memory file")
+        with self._preferences.file_transaction() as db:
+            edit = journal.FileEdit(db, Path(self.memory_dir) / name, f"agent:{tool}", task_id)
+            updated = transform(edit.text)
+            if updated == edit.text:
+                return
+            self._apply(edit, updated)
+
+    def history(self, limit: int = 50, *, observe: bool = True) -> list[dict]:
+        """Read recent changes, optionally recording external edits first."""
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("history limit must be between 1 and 1000")
+        if not observe:
+            return self._preferences.read_history(limit)
+        root = Path(self.memory_dir)
+        if not Path(self.preferences_path).exists() and not any((root / name).exists() for name in journal.FILES):
+            return []
+        with self._preferences.file_transaction() as db:
+            for name in journal.FILES:
                 try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                raise
-            self._preferences.bump_counter("profile_seq")
+                    text = journal.read_file(root / name)
+                except (ValueError, OSError):
+                    continue
+                journal.observe(db, name, text)
+            return journal.history(db, limit)
+
+    def undo(self, change_id: str) -> None:
+        """Undo one current change; never replay over intervening updates."""
+        if not isinstance(change_id, str) or not Path(self.preferences_path).is_file():
+            raise ValueError("unknown change; check memory history")
+        with self._preferences.file_transaction() as db:
+            row = journal.latest(db, change_id)
+            name = row["target"]
+            if name not in journal.FILES:
+                self._preferences.undo(db, row)
+                return
+            edit = journal.FileEdit(db, Path(self.memory_dir) / name, "undo", row["task_id"])
+            if edit.text != row["after"]:
+                raise ValueError("memory conflict: file changed outside ZeroAgent; refresh history")
+            if row["before"] is None:
+                edit.write(None)  # Undo creation, not an empty file.
+            else:
+                self._apply(edit, row["before"])
+
+    def organize(self, *, dry_run: bool = True) -> dict:
+        """Preview or apply reversible, exact duplicate cleanup. Never visit SOPs."""
+        changes = []
+        skipped = []
+        for name in journal.FILES:
+            path = Path(self.memory_dir) / name
+            try:
+                text = journal.read_file(path)
+            except (ValueError, OSError):
+                skipped.append(name)
+                continue
+            if not text:
+                continue
+            if journal.sensitive(text):
+                skipped.append(name)
+                continue
+            cleaned, removed = journal.organize_text(text)
+            if not removed:
+                continue
+            if not dry_run:
+                with self._preferences.file_transaction() as db:
+                    edit = journal.FileEdit(db, path, "organize", "")
+                    if edit.text != text:
+                        raise ValueError("memory conflict: file changed; preview again")
+                    self._apply(edit, cleaned)
+            changes.append({"path": name, "removed": removed, "reason": "duplicate bullets"})
+        return {"dry_run": dry_run, "changes": changes, "skipped": skipped}
 
     def get_global_memory_context(self, project_id: str = "", task_kind: str = "") -> str:
         """构建系统提示词中的记忆上下文部分.
@@ -409,6 +448,7 @@ class MemoryManager:
         project_id: str = "",
         task_kind: str = "",
         expected_revision: int | None = None,
+        source: str = "desktop",
     ) -> Preference:
         """Remove one scoped rule by identity, never by remembered wording."""
         return self._preferences.withdraw(
@@ -417,6 +457,7 @@ class MemoryManager:
             task_kind=task_kind,
             key=key,
             expected_revision=expected_revision,
+            source=source,
         )
 
     def withdraw_scope_preferences(
@@ -426,6 +467,7 @@ class MemoryManager:
         project_id: str = "",
         task_kind: str = "",
         keep: Iterable[str] = (),
+        source: str = "desktop",
     ) -> list[Preference]:
         """Retract one project/task exception while preserving named rules."""
         return self._preferences.withdraw_scope(
@@ -433,6 +475,7 @@ class MemoryManager:
             project_id=project_id,
             task_kind=task_kind,
             keep=keep,
+            source=source,
         )
 
     def _lang_suffix(self) -> str:

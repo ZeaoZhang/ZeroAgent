@@ -103,6 +103,8 @@ class CompletionCertificate:
     plan_remaining: Optional[int] = None
     final_text: str = ""
     verified_artifacts: tuple[str, ...] = ()
+    # Preserve the hash checked against the producing tool, not a later read.
+    artifact_digests: dict[str, str] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,8 @@ class TerminalEvent:
 
         certificate = asdict(self.certificate) if self.certificate else None
         if certificate is not None:
+            if not certificate["artifact_digests"]:
+                del certificate["artifact_digests"]
             certificate["verified_artifacts"] = list(
                 self.certificate.verified_artifacts
             )

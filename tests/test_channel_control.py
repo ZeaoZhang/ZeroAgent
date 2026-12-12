@@ -71,6 +71,44 @@ def test_corrupt_link_state_fails_open(monkeypatch, tmp_path):
     assert channel_control.get_channel_settings() == {}
 
 
+def test_link_write_fails_closed_on_unreadable_settings(monkeypatch, tmp_path):
+    path = tmp_path / "channels.json"
+    contents = '{"telegram": {"linked": false}}'
+    path.write_text(contents, encoding="utf-8")
+    monkeypatch.setenv("ZA_CHANNEL_SETTINGS_PATH", str(path))
+    open_path = type(path).open
+
+    def unreadable(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("settings unreadable")
+        return open_path(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "open", unreadable)
+        with pytest.raises(PermissionError):
+            channel_control.set_channel_linked("discord", True)
+
+    assert path.read_text(encoding="utf-8") == contents
+    assert not channel_control.is_channel_linked_for_delivery("telegram")
+
+
+def test_link_write_preserves_unrelated_entries_and_metadata(monkeypatch, tmp_path):
+    path = tmp_path / "channels.json"
+    monkeypatch.setenv("ZA_CHANNEL_SETTINGS_PATH", str(path))
+    data = {
+        "telegram": {"linked": False, "extra": 1},
+        "discord": {"linked": False, "extra": 2},
+        "future-channel": {"linked": False, "extra": 3},
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    assert channel_control.set_channel_linked("discord", True) == {
+        "telegram": {"linked": False}, "discord": {"linked": True},
+    }
+    data["discord"]["linked"] = True
+    assert json.loads(path.read_text(encoding="utf-8")) == data
+
+
 def test_unknown_channel_is_rejected(monkeypatch, tmp_path):
     monkeypatch.setenv("ZA_CHANNEL_SETTINGS_PATH", str(tmp_path / "channels.json"))
 
@@ -322,7 +360,7 @@ async def test_mixin_ignores_commands_when_unlinked(monkeypatch):
         source = "telegram"
 
         def __init__(self):
-            super().__init__(runner=None, user_tasks={})
+            super().__init__(router=None, user_tasks={})
             self.sent = []
 
         async def send_text(self, _chat_id, content, **_ctx):
@@ -332,6 +370,7 @@ async def test_mixin_ignores_commands_when_unlinked(monkeypatch):
 
     bot = FakeBot()
     await bot.handle_command("chat", "/help")
+    await bot.run_agent("chat", "ignored")
 
     assert bot.sent == []
 

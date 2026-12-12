@@ -1,6 +1,6 @@
 """Bot 前端共享基础设施.
 
-提供 AgentBotMixin (适配 AgentRunner 的 chat mixin) 以及
+提供基于 ChannelSession 的 AgentBotMixin 以及
 文本清理、文件提取、历史恢复等工具函数。
 """
 
@@ -8,22 +8,28 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import nullcontext
 from functools import lru_cache
-import glob
 import json
 import os
 from pathlib import Path
 import queue as Q
 import re
+import shutil
 import socket
 import sys
+from tempfile import TemporaryDirectory
 import time
+from typing import TYPE_CHECKING
 
 from zero_agent.core.localization import (
     PROMPT_CAPABILITY_FILE_DELIVERY,
     PROMPT_FILE_DELIVERY,
     PromptLocalizer,
 )
+
+if TYPE_CHECKING:
+    from zero_agent.extensions.builtin.channels.shared.session_router import ChannelSession, SessionRouter
 
 
 # —— 命令列表 ——
@@ -32,12 +38,14 @@ HELP_COMMANDS = (
     ("/help", "显示帮助"),
     ("/status", "查看状态"),
     ("/stop", "停止当前任务"),
+    ("/reply <wait_id> <answer>", "回复等待中的问题"),
+    ("/cancel", "取消等待或撤回本人排队中的任务"),
     ("/new", "开启新对话并清空当前上下文"),
     ("/restore", "恢复上次对话历史"),
     ("/continue", "列出可恢复会话"),
-    ("/continue [n]", "恢复第 n 个会话"),
-    ("/btw <q>", "side question — 临时插问主 agent 进展, 不打断主线"),
-    ("/review [scope]", "in-session code review; 默认审当前 git diff"),
+    ("/continue <id>", "恢复列出的历史会话"),
+    ("/btw <q>", "基于已保存对话临时提问，不影响当前任务"),
+    ("/review [scope]", "审阅本会话提供的内容"),
     ("/llm", "查看当前模型列表"),
     ("/llm [n]", "切换到第 n 个模型"),
 )
@@ -48,9 +56,11 @@ TELEGRAM_MENU_COMMANDS = (
     ("stop", "停止当前任务"),
     ("new", "开启新对话并清空当前上下文"),
     ("restore", "恢复上次对话历史"),
-    ("continue", "列出可恢复会话; /continue n 恢复第 n 个"),
-    ("btw", "临时插问主 agent 进展, 不打断主线"),
-    ("review", "in-session code review; /review scope 指定范围"),
+    ("continue", "列出可恢复会话；/continue id 恢复指定对话"),
+    ("reply", "回复指定待答问题"),
+    ("cancel", "取消等待或撤回本人排队中的任务"),
+    ("btw", "基于已保存对话临时提问"),
+    ("review", "审阅本会话提供的内容"),
     ("llm", "查看模型列表; /llm n 切换到指定模型"),
 )
 
@@ -65,11 +75,6 @@ TAG_PATS = [r"<" + t + r">.*?</" + t + r">" for t in ("thinking", "summary", "to
 BOT_CONFIG_ENV = "ZA_BOT_CONFIG_PATH"
 
 
-def _restore_globs() -> tuple:
-    """Return glob patterns for session log files from the configured sessions dir."""
-    from zero_agent.utils.session_paths import sessions_dir
-
-    return (os.path.join(sessions_dir(), "model_responses_*.txt"),)
 RESTORE_BLOCK_RE = re.compile(
     r"^=== (Prompt|Response) ===.*?\n(.*?)(?=^=== (?:Prompt|Response) ===|\Z)",
     re.DOTALL | re.MULTILINE,
@@ -179,6 +184,68 @@ def resolve_output_files(
     return resolved
 
 
+class OutputFiles:
+    """Request-owned copies outside the model's workspace, with original basenames."""
+
+    def __init__(self):
+        self._directory = TemporaryDirectory(prefix="za-channel-output-")
+        self.paths: list[str] = []
+
+    def capture(self, name, stream):
+        directory = Path(self._directory.name) / str(len(self.paths))
+        directory.mkdir()
+        target = directory / name
+        with target.open("xb") as copy:
+            shutil.copyfileobj(stream, copy)
+        self.paths.append(str(target))
+
+    def __enter__(self):
+        return self.paths
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self._directory.cleanup()
+
+
+def snapshot_output_files(text, workspace_dir, *, exclude=()) -> OutputFiles | None:
+    if not workspace_dir:
+        return None
+    from zero_agent.runners.channel_agent import open_workspace_attachment
+
+    root = Path(workspace_dir)
+    files = None
+    seen = {Path(path) for path in exclude}
+    for name in extract_files(text):
+        relative = Path(name)
+        path = root / relative
+        if path in seen:
+            continue
+        try:
+            # Use the same secure opener as file_read, and copy from the validated fd.
+            stream = open_workspace_attachment(root, name)
+        except (OSError, ValueError):
+            continue
+        with stream:
+            if files is None:
+                files = OutputFiles()
+            try:
+                files.capture(relative.name, stream)
+            except BaseException:
+                files.close()
+                raise
+        seen.add(path)
+    return files
+
+
+def output_files(raw_text, session, files):
+    """Use the request's snapshot or capture once for a direct send_done call."""
+    if files is None:
+        files = snapshot_output_files(raw_text, session.workspace_dir)
+    return files if isinstance(files, OutputFiles) else nullcontext(files or ())
+
+
 def strip_files(text: str) -> str:
     """移除文本中的 [FILE:path] 引用."""
     return re.sub(r"\[FILE:[^\]]+\]", "", text or "").strip()
@@ -201,11 +268,14 @@ def build_done_text(raw_text: str, *, workspace_dir=None, fallback_dirs=()) -> s
     files = resolve_output_files(
         raw_text, workspace_dir=workspace_dir, fallback_dirs=fallback_dirs,
     )
+    return _format_done_text(raw_text, files)
+
+
+def _format_done_text(raw_text, files):
     body = strip_files(clean_reply(raw_text))
     if files:
-        if extract_files(raw_text):
-            names = " · ".join(Path(path).name for path in files)
-            body = (body + "\n\n" if body else "") + f"📎 {names}"
+        names = " · ".join(Path(path).name for path in files)
+        body = (body + "\n\n" if body else "") + f"📎 {names}"
     return body or "..."
 
 
@@ -269,6 +339,8 @@ def terminal_notice(item: dict) -> str:
         }
         lines = [f"⏸️ {event['question']}"]
         lines.extend(f"{idx}. {candidate}" for idx, candidate in enumerate(event["candidates"], 1))
+        if wait_id := item.get("wait_id"):
+            lines.append(f"请回复: /reply {wait_id} <回答>")
         return "\n".join(lines)
     if status == "cancelled":
         return "⏹️ 已停止"
@@ -279,6 +351,10 @@ def terminal_notice(item: dict) -> str:
     if status == "failed":
         return f"❌ 任务失败（{reason}）"
     return f"❌ 未知终态 {status}（{reason}）"
+
+
+def terminal_attachment_notice(item: dict) -> str:
+    return "⚠️ 无法准备发送任务附件。" if item.get("attachment_error") else ""
 
 
 def terminal_reply_text(item: dict) -> str:
@@ -316,13 +392,6 @@ def terminal_output_text(item: dict) -> str:
 
 
 # —— 历史恢复 ——
-
-def _restore_log_files() -> list:
-    files = []
-    for pattern in _restore_globs():
-        files.extend(glob.glob(pattern))
-    return sorted(set(files))
-
 
 def _restore_text_pairs(content: str) -> list | None:
     """尝试从旧格式 (=== USER === / === Response ===) 恢复文本对话."""
@@ -435,20 +504,6 @@ def _restore_native_history(content: str) -> list | None:
     return None
 
 
-def format_restore() -> tuple:
-    """恢复最近一次对话历史. 返回 ((restored_lines, filename, count), None) 或 (None, error_msg)."""
-    files = _restore_log_files()
-    if not files:
-        return None, "❌ 没有找到历史记录"
-    latest = max(files, key=os.path.getmtime)
-    with open(latest, "r", encoding="utf-8") as f:
-        content = f.read()
-    restored = _restore_text_pairs(content) or _restore_native_history(content)
-    if not restored:
-        return None, "❌ 历史记录里没有可恢复内容"
-    count = sum(1 for line in restored if line.startswith("[USER]: "))
-    return (restored, os.path.basename(latest), count), None
-
 
 # —— 访问控制 ——
 
@@ -510,7 +565,7 @@ def require_runtime(runner, label: str, **required) -> None:
             f"in ${BOT_CONFIG_ENV} or environment variables"
         )
         sys.exit(1)
-    if runner.llmclient is None:
+    if not runner.llmclient:
         print(f"[{label}] ERROR: no usable LLM backend found")
         sys.exit(1)
 
@@ -597,7 +652,7 @@ def handle_extension_channel_command(runner, cmd):
 class AgentBotMixin:
     """Bot 前端 mixin, 提供命令处理和 agent 交互.
 
-    适配 ZeroAgent 的 AgentRunner.
+    每条消息绑定独立的 ChannelSession，不在 bot 上保存当前会话。
     子类需实现 send_text() 和 (可选) send_done().
 
     Attributes:
@@ -611,163 +666,108 @@ class AgentBotMixin:
     source = "chat"
     split_limit = 1500
     ping_interval = 20
+    thinking_text = "思考中..."
 
-    def __init__(self, runner, user_tasks: dict):
-        """初始化 mixin.
-
-        Args:
-            runner: AgentRunner 实例.
-            user_tasks: 用户任务状态字典 (chat_id → {"running": bool}).
-        """
-        self.runner = runner
+    def __init__(self, router: SessionRouter, user_tasks: dict):
+        """Track live requests separately even when they share a conversation."""
+        self.router = router
         self.user_tasks = user_tasks
 
     async def send_text(self, chat_id, content, **ctx):
         """发送文本消息 (子类必须实现)."""
         raise NotImplementedError
 
-    async def send_done(self, chat_id, raw_text, *, display_text=None, **ctx):
-        """发送任务完成消息 (默认调用 send_text)."""
-        workspace_dir = runner_workspace_dir(self.runner)
-        fallback_dirs = getattr(self, "output_file_fallback_dirs", ())
-        files = resolve_output_files(
-            raw_text, workspace_dir=workspace_dir, fallback_dirs=fallback_dirs,
-        )
-        body = resolve_done_display(
-            raw_text,
-            display_text,
-            workspace_dir=workspace_dir,
-            fallback_dirs=fallback_dirs,
-        )
-        if body:
-            await self.send_text(chat_id, body, **ctx)
-        send_file = getattr(self, "send_file", None)
-        if send_file:
-            for file_path in files:
-                try:
-                    await send_file(chat_id, file_path, **ctx)
-                except Exception as exc:
-                    print(f"[{self.label}] failed to send file {file_path}: {exc}")
+    def _done_text(self, raw_text, display_text, files):
+        if isinstance(display_text, str) and display_text.strip():
+            return display_text
+        return _format_done_text(raw_text, files)
 
-    async def handle_command(self, chat_id, cmd, **ctx):
+    async def send_done(self, chat_id, raw_text, *, session: ChannelSession | None = None,
+                        display_text=None, files=None, **ctx):
+        """Send the completed response with its request-owned attachments."""
+        if session is None:
+            session = self.router.bind(chat_id, chat_id)
+        with output_files(raw_text, session, files) as attachments:
+            body = self._done_text(raw_text, display_text, attachments)
+            if body:
+                await self.send_text(chat_id, body, **ctx)
+            send_file = getattr(self, "send_file", None)
+            if send_file:
+                for path in attachments:
+                    try:
+                        await send_file(chat_id, path, **ctx)
+                    except Exception as exc:
+                        print(f"[{self.label}] failed to send file {path}: {exc}")
+
+    async def handle_command(self, chat_id, cmd, *, session: ChannelSession | None = None, **ctx):
         if not channel_is_linked(self.source):
             return None
-        from zero_agent.extensions.builtin.channels.shared.continue_cmd import handle_frontend_command, reset_conversation
-        from zero_agent.extensions.builtin.channels.shared.btw_cmd import handle_frontend_command as handle_btw_frontend_command
-        from zero_agent.extensions.builtin.channels.shared.review_cmd import handle as handle_review_command
-
-        parts = (cmd or "").split()
-        op = (parts[0] if parts else "").lower()
-        runner = self.runner
+        if session is None:
+            session = self.router.bind(chat_id, chat_id)
+        parts = (cmd or "").split(maxsplit=1)
+        op = parts[0].lower() if parts else ""
 
         if op == "/help":
             return await self.send_text(chat_id, HELP_TEXT, **ctx)
-        if op == "/stop":
-            state = self.user_tasks.get(chat_id)
-            if state:
-                state["running"] = False
-            runner.abort()
-            return await self.send_text(chat_id, "⏹️ 正在停止...", **ctx)
-        if op == "/status":
-            llm = runner.get_llm_name() if runner.llmclient else "未配置"
-            return await self.send_text(
-                chat_id,
-                f"状态: {'🔴 运行中' if runner.is_running else '🟢 空闲'}\n"
-                f"LLM: [{runner.llm_no}] {llm}",
-                **ctx,
-            )
-        if op == "/llm":
-            if not runner.llmclient:
-                return await self.send_text(chat_id, "❌ 当前没有可用的 LLM 配置", **ctx)
-            if len(parts) > 1:
-                try:
-                    runner.next_llm(int(parts[1]))
-                    return await self.send_text(
-                        chat_id,
-                        f"✅ 已切换到 [{runner.llm_no}] {runner.get_llm_name()}",
-                        **ctx,
-                    )
-                except Exception:
-                    return await self.send_text(
-                        chat_id, f"用法: /llm <0-{len(runner.list_llms()) - 1}>", **ctx
-                    )
-            lines = [
-                f"{'→' if cur else '  '} [{i}] {name}"
-                for i, name, cur in runner.list_llms()
-            ]
-            return await self.send_text(chat_id, "LLMs:\n" + "\n".join(lines), **ctx)
-        if op == "/restore":
-            try:
-                restored_info, err = format_restore()
-                if err:
-                    return await self.send_text(chat_id, err, **ctx)
-                restored, fname, count = restored_info
-                runner.abort()
-                runner.history.extend(restored)
-                return await self.send_text(
-                    chat_id,
-                    f"✅ 已恢复 {count} 轮对话\n来源: {fname}\n(仅恢复上下文, 请输入新问题继续)",
-                    **ctx,
-                )
-            except Exception as e:
-                return await self.send_text(chat_id, f"❌ 恢复失败: {e}", **ctx)
-        if op == "/continue":
-            return await self.send_text(
-                chat_id, handle_frontend_command(runner, cmd), **ctx
-            )
-        if op == "/new":
-            return await self.send_text(chat_id, reset_conversation(runner), **ctx)
-        if op == "/btw":
-            answer = await asyncio.to_thread(handle_btw_frontend_command, runner, cmd)
-            return await self.send_text(chat_id, answer, **ctx)
-        if op == "/review":
-            return await self.run_agent(chat_id, cmd, **ctx)
-        extension_reply = handle_extension_channel_command(runner, cmd)
-        if extension_reply is not None:
-            return await self.send_text(chat_id, extension_reply, **ctx)
-        return await self.send_text(chat_id, HELP_TEXT, **ctx)
+        if op in ("/reply", "/review"):
+            return await self.run_agent(chat_id, cmd, session=session, **ctx)
+        answer = await asyncio.to_thread(session.command, cmd)
+        return await self.send_text(chat_id, answer, **ctx)
 
-    async def run_agent(self, chat_id, text, **ctx):
+    def run_agent(self, chat_id, text, *, session: ChannelSession | None = None, images=None, **ctx):
         if not channel_is_linked(self.source):
-            return None
-        state = {"running": True}
-        self.user_tasks[chat_id] = state
-        terminal = None
+            return asyncio.sleep(0)
+        if session is None:
+            session = self.router.bind(chat_id, chat_id)
+        # Bind and admit before scheduling a coroutine or sending progress.
+        options = {"images": images} if images else {}
+        dq = session.put_task(
+            text, source=self.source,
+            prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,), **options,
+        )
+        return self._deliver_task(chat_id, session, dq, **ctx)
+
+    async def _deliver_task(self, chat_id, session, dq, **ctx):
+        task = asyncio.current_task()
+        self.user_tasks[task] = (chat_id, session)
+
+        async def progress(text):
+            try:
+                await self.send_text(chat_id, text, **ctx)
+            except Exception as exc:
+                print(f"[{self.label}] progress reply failed: {type(exc).__name__}")
+
         try:
-            await self.send_text(chat_id, "思考中...", **ctx)
-            dq = self.runner.put_task(
-                text,
-                source=self.source,
-                prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-            )
-            last_ping = time.time()
-            while state["running"]:
+            await progress(self.thinking_text)
+            last_ping = time.monotonic()
+            while True:
                 try:
                     item = await asyncio.to_thread(dq.get, True, 3)
                 except Q.Empty:
-                    if self.runner.is_running and time.time() - last_ping > self.ping_interval:
-                        await self.send_text(chat_id, "⏳ 还在处理中, 请稍等...", **ctx)
-                        last_ping = time.time()
+                    if self.ping_interval and time.monotonic() - last_ping > self.ping_interval and session.is_running:
+                        await progress("⏳ 还在处理中, 请稍等...")
+                        last_ping = time.monotonic()
                     continue
                 if item.get("type") != "terminal":
                     continue
-                terminal = item
                 if item.get("status") == "completed":
                     await self.send_done(
                         chat_id,
                         terminal_output_text(item),
+                        session=session,
                         display_text=terminal_reply_text(item),
+                        files=item.get("files", ()),
                         **ctx,
                     )
+                    if notice := terminal_attachment_notice(item):
+                        await self.send_text(chat_id, notice, **ctx)
                 else:
                     await self.send_text(chat_id, terminal_notice(item), **ctx)
                 break
-            if not state["running"] and terminal is None:
-                await self.send_text(chat_id, "⏹️ 已停止", **ctx)
         except Exception as e:
             import traceback
             print(f"[{self.label}] run_agent error: {e}")
             traceback.print_exc()
             await self.send_text(chat_id, f"❌ 错误: {e}", **ctx)
         finally:
-            self.user_tasks.pop(chat_id, None)
+            self.user_tasks.pop(task, None)

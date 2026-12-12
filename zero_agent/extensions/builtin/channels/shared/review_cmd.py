@@ -62,6 +62,10 @@ _HEADER_EN = "> 🔍 /review (in-session) → main agent reviews here, echoes th
 
 
 def handle(agent, body: str, display_queue) -> Optional[str]:
+    return prepare(agent.config.memory_dir, body, display_queue)
+
+
+def prepare(memory_dir: str, body: str, display_queue) -> Optional[str]:
     """body 是已剥离 `/review` 前缀的纯参数文本.
 
     help → 推 completed terminal; 否则注入 user_request 到 inline prompt return 给主 agent.
@@ -77,4 +81,36 @@ def handle(agent, body: str, display_queue) -> Optional[str]:
     en = os.environ.get("ZA_LANG", "").strip().lower() == "en"
     user_request = body or (_DEFAULT_REQUEST_EN if en else _DEFAULT_REQUEST_ZH)
     header = _HEADER_EN if en else _HEADER_ZH
-    return header + _render_prompt(user_request, agent.config.memory_dir)
+    return header + _render_prompt(user_request, memory_dir)
+
+
+def prepare_channel(body: str, display_queue, *, language: str) -> str | None:
+    """Review material already supplied to this conversation."""
+    if body in ("help", "?", "-h", "--help"):
+        display_queue.put(TerminalEvent(
+            status=TerminalStatus.COMPLETED, reason="slash_command", source="system",
+            text=(
+                "Usage: `/review [scope]`. Paste the relevant diff or attach files to this conversation."
+                if language == "en" else
+                "用法：`/review [范围]`。请在本会话中粘贴改动或上传文件。"
+            ),
+        ).to_dict())
+        return None
+    if language == "en":
+        request = body or "Review the relevant changes supplied in this conversation."
+        return (
+            "Review only the material provided in this conversation. Use file_read for referenced "
+            "files in this conversation's workspace. If the review scope or evidence is missing, "
+            "use ask_user to request the specific files or diff. Report actionable findings in "
+            "severity order, with file and line where known, impact, and a suggested fix. "
+            "State any material you could not inspect. Return the review inline.\n\n"
+            f"Requested scope:\n{request}"
+        )
+    request = body or "审阅本会话中提供的相关改动。"
+    return (
+        "仅审阅本会话提供的材料。使用 file_read 读取本会话工作区中指定的文件。"
+        "范围不明确或证据不足时，使用 ask_user 请求具体的文件或改动。"
+        "按严重程度给出可执行的问题，注明已确认的文件和行号、影响及修复建议。"
+        "说明无法核查的范围，在对话中直接返回审阅结果。\n\n"
+        f"审阅范围：\n{request}"
+    )

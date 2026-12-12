@@ -387,10 +387,18 @@ def setup(ctx: Any) -> None:
                     "已拦截：工具声明了 execute，但未声明 execute_code_keys，"
                     "无法判定执行内容。"
                 )
+            is_mcp = getattr(_definition(call), "category", None) == "mcp"
+            if is_mcp:
+                from .mcp_client import _has_execute_arguments
+
+                if not _has_execute_arguments(args, keys):
+                    return ctx.block("已拦截：MCP 执行缺少已声明的代码参数，无法判定执行内容。")
             code, reason = _collect_code_text(args, ctx.runtime, keys)
             if reason is not None:
                 return ctx.block(reason)
             if not code.strip():
+                if is_mcp:
+                    return ctx.block("已拦截：无法判定 MCP 将执行的代码。")
                 # 参数为空时 code_run 会转而执行本轮回复的围栏代码块；判定必须
                 # 覆盖那一份内容。两者都为空说明本次调用不会执行任何代码
                 # （工具自身会报参数错误），因此不在这里伪造安全结论。

@@ -46,7 +46,10 @@ from __future__ import annotations
 
 import asyncio, contextlib, copy, hmac, importlib, ipaddress, json, os, re, secrets, shutil, signal, sqlite3, sys, urllib.parse, webbrowser
 import threading, time, traceback, uuid
+import socket
 from collections import OrderedDict
+from hashlib import sha256
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -69,8 +72,10 @@ from zero_agent.extensions.builtin.channels.config import (
 )
 from zero_agent.frontends.session_store import SessionStore
 from zero_agent.utils.subagent_registry import (
-    process_is_running,
     read_subagent_events,
+    registry_owner_alive,
+    request_subagent_cancel,
+    take_subagent_cancel,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -284,6 +289,7 @@ _DEFAULT_TOKEN_USAGE: Dict[str, Any] = {
     "input": 0,
     "output": 0,
     "total": 0,
+    "contextEstimated": False,
     "limit": 200000,
     "cacheRead": 0,
     "cacheCreation": 0,
@@ -313,6 +319,7 @@ def _normalize_token_usage(value: Any) -> Dict[str, Any]:
         pass
     if isinstance(raw.get("cacheMetricsAvailable"), bool):
         result["cacheMetricsAvailable"] = raw["cacheMetricsAvailable"]
+    result["contextEstimated"] = raw.get("contextEstimated") is True
     return result
 
 
@@ -432,17 +439,11 @@ def _normalize_sub_agents(value: Any) -> List[Dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         agent = copy.deepcopy(raw)
-        if agent.get("status") in {"running", "waiting"}:
-            if agent.get("type") == "subagent" and process_is_running(agent.get("pid")):
-                pass
-            else:
-                agent["status"] = "failed" if agent.get("type") == "subagent" else "cancelled"
-                agent["updated_at"] = time.time()
-                agent["reason"] = (
-                    "process_exited_without_final_event"
-                    if agent.get("type") == "subagent"
-                    else "bridge_restarted"
-                )
+        if agent.get("status") in {"running", "waiting"} and not agent.get("terminal"):
+            if agent.get("type") != "subagent":
+                agent.update(status="cancelled", updated_at=time.time(), reason="bridge_restarted")
+            elif not agent.get("cancel_supported"):
+                agent.update(status="failed", updated_at=time.time(), reason="worker_status_unavailable")
         agents.append(agent)
     return agents
 
@@ -597,6 +598,7 @@ class AgentManager:
         self._last_persisted_state = self._capture_session_state()
         if any(
             agent.get("type") == "subagent" and agent.get("status") in {"running", "waiting"}
+            and not agent.get("terminal")
             for sess in self.sessions.values()
             for agent in sess.sub_agents
         ):
@@ -1181,9 +1183,8 @@ class AgentManager:
                 )
 
     def _subagent_registry_path(self, sess: Session) -> str:
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", sess.id)[:100] or "session"
-        registry_dir = Path(self.sessions_dir) / ".subagents"
-        return str(registry_dir / f"{safe_id}.jsonl")
+        key = sha256(sess.id.encode("utf-8")).hexdigest()
+        return str(Path(self.sessions_dir) / ".subagents" / key / "events.jsonl")
 
     def _configure_subagent_tracking(self, agent: Any, sess: Session) -> bool:
         runner_agent = getattr(agent, "_agent", agent)
@@ -1191,7 +1192,7 @@ class AgentManager:
         if config is None:
             return False
         registry_path = self._subagent_registry_path(sess)
-        Path(registry_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(registry_path).parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         config._desktop_subagent_registry_path = registry_path
         config._desktop_session_id = sess.id
         config._desktop_agent_id = f"session:{sess.id}"
@@ -1201,14 +1202,6 @@ class AgentManager:
         with self.lock:
             if self._subagent_monitor_thread and self._subagent_monitor_thread.is_alive():
                 return
-            for sess in self.sessions.values():
-                if sess.id in self._subagent_registry_offsets:
-                    continue
-                try:
-                    size = os.path.getsize(self._subagent_registry_path(sess))
-                except OSError:
-                    size = 0
-                self._subagent_registry_offsets[sess.id] = size
             self._subagent_monitor_thread = threading.Thread(
                 target=self._monitor_subagent_registries,
                 name="DesktopSubagentMonitor",
@@ -1221,58 +1214,57 @@ class AgentManager:
             with self.lock:
                 sessions = list(self.sessions.values())
             for sess in sessions:
-                registry_path = self._subagent_registry_path(sess)
-                offset = self._subagent_registry_offsets.get(sess.id, 0)
-                events, next_offset = read_subagent_events(registry_path, offset)
-                self._subagent_registry_offsets[sess.id] = next_offset
-                changed = False
-                with self.lock:
-                    if self.sessions.get(sess.id) is not sess:
-                        continue
-                    for event in events:
-                        if event.get("type") != "subagent" or not event.get("id"):
-                            continue
-                        event_id = str(event["id"])
-                        try:
-                            event_time = float(event.get("updated_at") or event.get("created_at") or 0)
-                        except (TypeError, ValueError):
-                            continue
-                        existing = next(
-                            (record for record in sess.sub_agents if record.get("id") == event_id),
-                            None,
-                        )
-                        if existing is not None:
-                            try:
-                                existing_time = float(existing.get("updated_at") or 0)
-                            except (TypeError, ValueError):
-                                existing_time = 0
-                            if existing_time > event_time:
-                                continue
-                            existing.update(copy.deepcopy(event))
-                        else:
-                            record = copy.deepcopy(event)
-                            if sess.sub_agents and sess.sub_agents[0].get("type") == "session-agent":
-                                sess.sub_agents.insert(1, record)
-                            else:
-                                sess.sub_agents.insert(0, record)
-                        changed = True
-
-                    for record in sess.sub_agents:
-                        if (
-                            record.get("type") == "subagent"
-                            and record.get("status") in {"running", "waiting"}
-                            and not process_is_running(record.get("pid"))
-                        ):
-                            record["status"] = "failed"
-                            record["updated_at"] = time.time()
-                            record["reason"] = "process_exited_without_final_event"
-                            changed = True
-                    if changed:
-                        sess.updated_at = time.time()
-                        self._persist_sessions()
-                if changed:
+                if self._poll_subagent_registry(sess):
                     emit_session_state(sess, sess.status)
             time.sleep(0.5)
+
+    def _poll_subagent_registry(self, sess: Session) -> bool:
+        registry_path = self._subagent_registry_path(sess)
+        offset = self._subagent_registry_offsets.get(sess.id, 0)
+        events, next_offset = read_subagent_events(registry_path, offset)
+        self._subagent_registry_offsets[sess.id] = next_offset
+        changed = False
+        with self.lock:
+            if self.sessions.get(sess.id) is not sess:
+                return False
+            by_id = {str(record.get("id")): record for record in sess.sub_agents}
+            for event in events:
+                if event.get("type") != "subagent" or not event.get("id"):
+                    continue
+                event_id = str(event["id"])
+                existing = by_id.get(event_id)
+                try:
+                    event_time = float(event.get("updated_at") or event.get("created_at") or 0)
+                    existing_time = float(existing.get("updated_at") or 0) if existing else 0
+                except (TypeError, ValueError):
+                    continue
+                if existing is not None:
+                    if existing_time > event_time or (existing.get("terminal") and not event.get("terminal")):
+                        continue
+                    existing.update(copy.deepcopy(event))
+                else:
+                    record = copy.deepcopy(event)
+                    pos = int(bool(sess.sub_agents and sess.sub_agents[0].get("type") == "session-agent"))
+                    sess.sub_agents.insert(pos, record)
+                    by_id[event_id] = record
+                changed = True
+
+            for record in sess.sub_agents:
+                if (record.get("type") != "subagent" or record.get("terminal")
+                        or record.get("status") not in {"running", "waiting"}):
+                    continue
+                agent_id = str(record.get("id") or "")
+                if registry_owner_alive(registry_path, agent_id):
+                    continue
+                # Preserve the timestamp so a concurrent terminal can still win.
+                record.update(status="failed", reason="worker_owner_exited", terminal=True)
+                take_subagent_cancel(registry_path, agent_id)
+                changed = True
+            if changed:
+                sess.updated_at = time.time()
+                self._persist_sessions()
+        return changed
+
     def list_model_profiles(self):
         self.ensure_project_import_path()
         try:
@@ -1593,10 +1585,11 @@ class AgentManager:
     def memory_profile(self) -> dict:
         """Return the injected user profile, revision and scoped rules."""
         mm = self._profile_memory_manager()
+        profile, revision = mm.read_profile_snapshot()
         return {
-            "profile": mm.read_user_profile(),
+            "profile": profile,
             "path": mm.profile_path,
-            "revision": mm.profile_revision(),
+            "revision": revision,
             "preferences": [p.to_dict() for p in mm.list_preferences()],
         }
 
@@ -1607,7 +1600,7 @@ class AgentManager:
         mm = self._profile_memory_manager()
         revision = mm.save_user_profile(profile, expected_revision)
         return {
-            "profile": mm.read_user_profile(),
+            "profile": profile,
             "path": mm.profile_path,
             "revision": revision,
             "preferences": [p.to_dict() for p in mm.list_preferences()],
@@ -2146,6 +2139,7 @@ class AgentManager:
             "input": stats.get("total_input_tokens", 0),
             "output": stats.get("total_output_tokens", 0),
             "total": current_context,
+            "contextEstimated": last_prompt <= 0,
             "limit": limit,
             "cacheRead": stats.get("total_cache_read_tokens", 0),
             "cacheCreation": stats.get("total_cache_creation_tokens", 0),
@@ -2575,24 +2569,7 @@ class AgentManager:
                 raise web.HTTPNotFound(text=json.dumps({"error": "agent not found"}, ensure_ascii=False), content_type="application/json")
             record_type = record.get("type") or "session-agent"
             if record_type == "subagent":
-                if record.get("status") in {"running", "waiting"}:
-                    try:
-                        pid = int(record.get("pid") or 0)
-                    except (TypeError, ValueError):
-                        pid = 0
-                    try:
-                        if pid > 0:
-                            if record.get("detached") and os.name != "nt":
-                                os.killpg(pid, signal.SIGTERM)
-                            else:
-                                os.kill(pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        record["reason"] = "cancel_signal_failed"
-                    record["status"] = "cancelled"
-                    record["updated_at"] = time.time()
-                    record["reason"] = record.get("reason") or "user_cancelled"
+                if self._request_child_cancel_locked(sess, record):
                     sess.updated_at = time.time()
                     self._persist_sessions()
                 agents = _clone_agent_records(sess.sub_agents)
@@ -2619,25 +2596,19 @@ class AgentManager:
         emit_session_state(sess, state)
         return {"ok": True, "sessionId": sid, "agentId": agent_id, "agents": agents}
 
+    def _request_child_cancel_locked(self, sess: Session, record: dict) -> bool:
+        if (record.get("status") not in {"running", "waiting"}
+                or record.get("terminal") or not record.get("cancel_supported")):
+            return False
+        requested = request_subagent_cancel(self._subagent_registry_path(sess), str(record["id"]))
+        # The owner confirms the terminal state. Keep its timestamp ordering.
+        record["reason"] = "cancellation_requested" if requested else "cancel_request_failed"
+        return True
+
     def _cancel_child_agents_locked(self, sess: Session) -> None:
         for record in sess.sub_agents:
-            if record.get("type") != "subagent" or record.get("status") not in {"running", "waiting"}:
-                continue
-            try:
-                pid = int(record.get("pid") or 0)
-            except (TypeError, ValueError):
-                pid = 0
-            try:
-                if pid > 0:
-                    if record.get("detached") and os.name != "nt":
-                        os.killpg(pid, signal.SIGTERM)
-                    else:
-                        os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            record["status"] = "cancelled"
-            record["updated_at"] = time.time()
-            record["reason"] = "parent_session_cancelled"
+            if record.get("type") == "subagent":
+                self._request_child_cancel_locked(sess, record)
 
 
 import base64
@@ -3212,6 +3183,16 @@ async def slash_resolve_handler(request):
     args_text = str(data.get("args") or data.get("argsText") or "").strip()
     if not command.startswith("/"):
         command = "/" + command
+    if command == "/scheduler":
+        from zero_agent.frontends.desktop_commands import scheduler_run_command
+
+        try:
+            ok, message = scheduler_run_command(args_text)
+        except OSError:
+            return json_ok({"ok": False, "error": "Scheduler state unavailable."}, status=500)
+        if not ok:
+            return json_ok({"ok": False, "error": message}, status=400)
+        return json_ok({"ok": True, "command": command, "message": message})
     try:
         from zero_agent.frontends.desktop_commands import prompt_for
         prompt = prompt_for(command, args_text)
@@ -3273,6 +3254,27 @@ async def scheduler_start_handler(request):
         }, status=200 if ok else 409)
     except Exception as e:
         return json_ok({"ok": False, "error": f"Failed to start scheduler: {type(e).__name__}: {e}"}, status=500)
+
+
+async def workbench_handler(request):
+    """Serve local operator data under the same authentication as session history."""
+    from zero_agent.frontends.commands import workbench
+
+    if request.method in {"GET", "HEAD"}:
+        payload = await asyncio.to_thread(workbench.snapshot)
+    else:
+        data = await read_json(request)
+        try:
+            payload = await asyncio.to_thread(workbench.apply_action, data)
+        except workbench.Conflict as exc:
+            return json_ok({"ok": False, "error": str(exc), "conflict": True}, status=409)
+        except ValueError:
+            return json_ok({"ok": False, "error": "请求参数无效或目标不存在。"}, status=400)
+        except (OSError, sqlite3.Error):
+            return json_ok({"ok": False, "error": "无法访问本地数据，请检查文件权限。"}, status=500)
+    response = json_ok(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 async def memory_profile_get_handler(request):
@@ -3934,6 +3936,8 @@ def create_app(
         from zero_agent.frontends.channel_onboarding import WechatQrManager
 
         wechat_qr_manager = WechatQrManager()
+    app.router.add_get("/workbench", workbench_handler)
+    app.router.add_post("/workbench/action", workbench_handler)
     app.router.add_get("/memory/profile", memory_profile_get_handler)
     app.router.add_post("/memory/profile", memory_profile_save_handler)
     app.router.add_get("/memory/preferences", memory_preferences_get_handler)
@@ -4068,21 +4072,98 @@ def create_app(
     return app
 
 
-if __name__ == "__main__":
+class BridgeBindError(OSError):
+    """The bridge could not reserve every address for its listener."""
+
+
+@contextlib.contextmanager
+def reserve_bridge_listeners(host: str, port: int) -> Iterator[list[socket.socket]]:
+    """Hold the bound sockets until the HTTP runner takes ownership."""
+    with contextlib.ExitStack() as stack:
+        try:
+            addresses = socket.getaddrinfo(host.strip("[]"), port, type=socket.SOCK_STREAM)
+            endpoints = dict.fromkeys((family, address) for family, _, _, _, address in addresses)
+            listeners = [
+                stack.enter_context(socket.create_server(address, family=family, backlog=128))
+                for family, address in endpoints
+            ]
+        except OSError:
+            raise BridgeBindError("Cannot bind Web2 on the configured host and port.") from None
+        yield listeners
+
+
+async def start_bound_bridge(
+    listeners: list[socket.socket], security: BridgeSecurity, *, handle_signals: bool = False,
+) -> web.AppRunner:
+    """Run application startup only after the caller has reserved its listeners."""
+    app = create_app(security=security, host=security.host, port=security.port)
+    # Never log requests. WebSocket URLs may carry the bridge credential.
+    runner = web.AppRunner(app, access_log=None, handle_signals=handle_signals, shutdown_timeout=3)
+    try:
+        await runner.setup()
+        for listener in listeners:
+            await web.SockSite(runner, listener).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    return runner
+
+
+def run_bridge(
+    host: str,
+    port: int,
+    *,
+    standalone: bool = False,
+    open_browser: bool = False,
+    on_ready: Callable[[str], None] | None = None,
+) -> None:
+    """Run a desktop bridge and publish its token only once its site is ready."""
+    security = load_bridge_security(host, port)
+    with reserve_bridge_listeners(host, port) as listeners:
+        if standalone:
+            try:
+                bridge_log = configure_bridge_logging(manager.sessions_dir)
+            except Exception as exc:  # noqa: BLE001 - 日志失败不得阻断桌面端
+                print(f"configure bridge logging failed: {exc}", file=sys.stderr)
+            else:
+                if bridge_log:
+                    print(f"bridge log: {bridge_log}", file=sys.stderr)
+        adopt_bridge_token(security)
+
+        async def serve() -> None:
+            runner = await start_bound_bridge(listeners, security, handle_signals=standalone)
+            try:
+                if standalone or open_browser:
+                    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+                    url = f"http://{url_host}:{port}/"
+                    if standalone:
+                        print(f"ZeroAgent Web2 bridge: {url}  ws://{url_host}:{port}/ws", file=sys.stderr)
+                    if open_browser:
+                        browser_url = f"{url}#token={urllib.parse.quote(security.token, safe='')}"
+                        with contextlib.suppress(webbrowser.Error, OSError):
+                            await asyncio.to_thread(webbrowser.open, browser_url)
+                if on_ready is not None:
+                    on_ready(security.token)
+                await asyncio.Event().wait()
+            finally:
+                await runner.cleanup()
+
+        asyncio.run(serve())
+
+
+def main() -> int:
     host = os.environ.get("BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("BRIDGE_PORT", "14168"))
     try:
-        bridge_log = configure_bridge_logging(manager.sessions_dir)
-    except Exception as exc:  # noqa: BLE001 - 日志失败不得阻断桌面端
-        bridge_log = ""
-        print(f"configure bridge logging failed: {exc}", file=sys.stderr)
-    if bridge_log:
-        print(f"bridge log: {bridge_log}", file=sys.stderr)
-    security = load_bridge_security(host, port)
-    adopt_bridge_token(security)
-    url = f"http://{host}:{port}/"
-    browser_url = f"{url}#token={urllib.parse.quote(security.token, safe='')}"
-    print(f"ZeroAgent Web2 bridge: {url}  ws://{host}:{port}/ws", file=sys.stderr)
-    if os.environ.get("ZA_DESKTOP_BRIDGE_NO_BROWSER") != "1":
-        threading.Timer(0.8, lambda: webbrowser.open(browser_url)).start()
-    web.run_app(create_app(security=security, host=host, port=port), host=host, port=port, print=None)
+        run_bridge(host, port, standalone=True,
+                   open_browser=os.environ.get("ZA_DESKTOP_BRIDGE_NO_BROWSER") != "1")
+    except BridgeBindError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, web.GracefulExit):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

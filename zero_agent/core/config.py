@@ -126,11 +126,14 @@ def default_config_path() -> Path:
     return PROJECT_ROOT / "config.yaml"
 
 
-def load_default_config() -> "AgentConfig":
-    """Load the default config from project config.yaml, then env fallback."""
+def load_default_config(*, seed_mtime: bool = True, require_explicit: bool = False) -> "AgentConfig":
+    """Load the default configuration.
+
+    With require_explicit, an explicitly selected ZA_CONFIG_PATH must be readable.
+    """
     path = default_config_path()
-    if path.is_file():
-        config = AgentConfig.from_yaml(path)
+    if (require_explicit and os.environ.get("ZA_CONFIG_PATH")) or path.is_file():
+        config = AgentConfig.from_yaml(path, seed_mtime=seed_mtime)
     else:
         config = AgentConfig.from_env()
     config._source_path = _config_path_key(path)  # type: ignore[attr-defined]
@@ -503,7 +506,7 @@ class AgentConfig:
         return config
 
     @classmethod
-    def _from_dict(cls, data: dict) -> "AgentConfig":
+    def _from_dict(cls, data: dict, *, resolve_credentials: bool = True) -> "AgentConfig":
         """Build AgentConfig from parsed YAML data."""
         data = data or {}
         extensions_data = data.get("extensions") or {}
@@ -520,7 +523,7 @@ class AgentConfig:
         for name, cfg in data.get("llm_backends", {}).items():
             backend_data = dict(cfg or {})
             api_key = backend_data.get("api_key")
-            if isinstance(api_key, str):
+            if resolve_credentials and isinstance(api_key, str):
                 match = env_pattern.fullmatch(api_key)
                 if match:
                     env_name = match.group(1)
@@ -574,6 +577,39 @@ class AgentConfig:
                 safety_data.get("allow_paths"), "allow_paths",
             ),
         )
+
+
+STORAGE_PATH_ENV = {
+    "memory_dir": "ZA_MEMORY_DIR",
+    "workspace_dir": "ZA_WORKSPACE_DIR",
+    "sessions_dir": "ZA_SESSIONS_DIR",
+}
+
+
+def storage_config(data: dict | None, config_path: Path) -> AgentConfig:
+    """Resolve runtime storage paths without constructing any model backends."""
+    if data is None:
+        values = {key: os.environ[env] for key, env in STORAGE_PATH_ENV.items() if env in os.environ}
+        base = Path.cwd()
+    else:
+        extensions = data.get("extensions")
+        if extensions is None:
+            extensions = {}
+        if not isinstance(extensions, dict):
+            raise ValueError("Invalid extensions configuration")
+        keys = (*STORAGE_PATH_ENV, "log_dir")
+        values = {key: data[key] for key in keys if key in data}
+        values["extensions_home"] = extensions.get("home")
+        base = config_path.absolute().parent
+    if any(
+        (value is not None or key in STORAGE_PATH_ENV)
+        and (not isinstance(value, str) or "\x00" in value or (key in STORAGE_PATH_ENV and not value))
+        for key, value in values.items()
+    ):
+        raise ValueError("Invalid configured storage path")
+    config = AgentConfig(**values)
+    config._resolve_paths(str(base))
+    return config
 
 
 def _parse_browser_tools_mode(value: object) -> str:

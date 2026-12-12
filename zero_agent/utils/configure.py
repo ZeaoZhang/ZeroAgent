@@ -1,7 +1,7 @@
 """交互式配置向导 — ZeroAgent 终端配置助手.
 
 引导用户完成 LLM 提供商选择、API Key 输入、模型选择等，
-生成项目根目录 config.yaml 配置文件。
+首次创建 config.yaml（支持 ZA_CONFIG_PATH，不替换已有配置）。
 
 用法:
     python -m zero_agent.utils.configure          # 交互模式
@@ -10,12 +10,21 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
-from getpass import getpass
-from typing import Optional
+import tempfile
+import warnings
+from getpass import GetPassWarning, getpass
+from sys import platform
+from urllib.parse import urlsplit
 
-from zero_agent.core.config import default_config_path, project_root
+import yaml
+
+from zero_agent.core.config import default_config_path
+
+_KEY_ENV = "ZA_LLM_API_KEY"
+_KEY_REFERENCE = "${ZA_LLM_API_KEY}"
 
 
 # 预定义提供商配置
@@ -58,49 +67,79 @@ PROVIDERS: dict[str, dict] = {
 }
 
 
-def main(argv: Optional[list[str]] = None) -> None:
-    """配置向导主入口.
+def main(argv: list[str] | None = None) -> int:
+    """Run first-time configuration without starting an agent."""
+    parser = argparse.ArgumentParser(
+        prog="zero-agent onboard", allow_abbrev=False,
+        description="首次创建配置；设置 ZA_CONFIG_PATH 可选择其他文件，不覆盖已有配置。",
+    )
+    parser.add_argument(
+        "--auto", action="store_true", help="从环境变量配置；运行时仍需设置 ZA_LLM_API_KEY"
+    )
+    args = parser.parse_args(argv)
+    try:
+        if os.path.lexists(default_config_path()):
+            raise FileExistsError
+        print(f"ZeroAgent 配置向导 — {default_config_path()}")
+        if args.auto:
+            _auto_configure()
+        else:
+            _interactive_configure()
+        return 0
+    except FileExistsError:
+        print("已有配置，未覆盖。请选择新的 ZA_CONFIG_PATH。", file=sys.stderr)
+    except (EOFError, KeyboardInterrupt, GetPassWarning):
+        print("已取消。请在交互终端配置，或使用 --auto。", file=sys.stderr)
+    except _UnsafeApiBase:
+        print("Windows 配置的 API Base URL 不得包含用户名、密码或查询参数。", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError):
+        print("无法创建配置，请检查 ZA_CONFIG_PATH 和写入权限。", file=sys.stderr)
+    except _MissingInput as exc:
+        print(f"需要设置 {exc}", file=sys.stderr)
+    return 1
 
-    Args:
-        argv: 命令行参数列表.
-    """
-    args = sys.argv[1:] if argv is None else argv
-    auto_mode = "--auto" in args
 
-    print("ZeroAgent 配置向导")
-    print("=" * 40)
+class _MissingInput(Exception):
+    """Missing field name only; never include the supplied value."""
 
-    if auto_mode:
-        _auto_configure()
-    else:
-        _interactive_configure()
+
+class _UnsafeApiBase(Exception):
+    """API URL containing credentials that should not be saved."""
+
+
+def _validate_api_base(api_base: str) -> None:
+    if platform == "win32":
+        url = urlsplit(api_base)
+        # Provider-specific query parameter names cannot identify all secrets.
+        if url.username is not None or url.query:
+            raise _UnsafeApiBase
 
 
 def _auto_configure() -> None:
     """从环境变量自动生成配置."""
-    provider = os.environ.get("ZA_LLM_PROVIDER", "anthropic")
-    api_key = os.environ.get("ZA_LLM_API_KEY", "")
-    api_base = os.environ.get(
-        "ZA_LLM_API_BASE",
-        "https://api.anthropic.com" if provider == "anthropic" else "",
+    provider = os.environ.get("ZA_LLM_PROVIDER", "anthropic").strip()
+    default_base = next(
+        (info["api_base"] for info in PROVIDERS.values() if info["provider"] == provider),
+        "",
     )
-    model = os.environ.get("ZA_LLM_MODEL", "")
-    workspace = os.environ.get("ZA_WORKSPACE_DIR", str(project_root() / "workspace"))
-
-    if not api_key:
-        print("[Error] 未设置 ZA_LLM_API_KEY 环境变量")
-        sys.exit(1)
-    if not model:
-        print("[Error] 未设置 ZA_LLM_MODEL 环境变量")
-        sys.exit(1)
-
-    config = _build_config_yaml(provider, api_key, api_base, model, workspace)
-    _write_config(config)
-    print("  已从环境变量生成配置")
+    api_base = os.environ.get("ZA_LLM_API_BASE", default_base)
+    _validate_api_base(api_base)
+    for name in (_KEY_ENV, "ZA_LLM_MODEL"):
+        if not os.environ.get(name, "").strip():
+            raise _MissingInput(name)
+    _write_config(_build_config_yaml(
+        provider, _KEY_REFERENCE, api_base, os.environ["ZA_LLM_MODEL"].strip(),
+        os.environ.get("ZA_WORKSPACE_DIR") or "./workspace",
+    ))
+    print("使用环境变量引用，运行时请保持 ZA_LLM_API_KEY 已设置。")
 
 
 def _interactive_configure() -> None:
     """交互式配置向导."""
+    use_env_key = platform == "win32"
+    if use_env_key and not os.environ.get(_KEY_ENV, "").strip():
+        raise _MissingInput(_KEY_ENV)
+
     # 步骤 1: 提供商选择
     print("\n可选 LLM 提供商:")
     for key, info in PROVIDERS.items():
@@ -125,49 +164,47 @@ def _interactive_configure() -> None:
         custom_models = _prompt("  模型 ID（逗号分隔，可选）").strip()
         if custom_models:
             available_models = [m.strip() for m in custom_models.split(",")]
+    _validate_api_base(api_base)
 
     # 步骤 3: API Key
     print(f"\n提供商: {provider}")
-    if api_base:
-        print(f"API Base: {api_base}")
-    api_key = getpass("API Key (输入不可见): ").strip()
-    if not api_key:
-        print("[Error] API Key 不能为空")
-        sys.exit(1)
+    if use_env_key:
+        api_key = _KEY_REFERENCE
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            api_key = getpass("API Key (输入不可见): ").strip()
+        if not api_key:
+            raise _MissingInput("API Key")
 
     # 步骤 4: 模型选择
     model = _select_model(available_models, provider)
 
     # 步骤 5: 工作目录
     print()
-    default_ws = str(project_root() / "workspace")
+    default_ws = os.environ.get("ZA_WORKSPACE_DIR") or "./workspace"
     workspace = _prompt("工作目录", default=default_ws)
 
     # 步骤 6: 生成并写入配置（预览不得回显真实 key）
     print()
     preview = _build_config_yaml(
-        provider, _mask_secret(api_key), api_base, model, workspace
+        provider, "***", "***" if api_base else "", model, workspace
     )
     print("\n即将生成的配置:")
     print("-" * 40)
     print(preview)
     print("-" * 40)
 
-    confirm = _prompt("\n保存配置? (Y/n)", default="Y").lower()
+    key_storage = "从 ZA_LLM_API_KEY 读取密钥" if use_env_key else "含明文 API Key，仅本人可读写"
+    confirm = _prompt(f"\n保存配置（{key_storage}）? (Y/n)", default="Y").lower()
     if confirm in ("", "y", "yes"):
         _write_config(
             _build_config_yaml(provider, api_key, api_base, model, workspace)
         )
+        if use_env_key:
+            print("使用环境变量引用，运行时请保持 ZA_LLM_API_KEY 已设置。")
     else:
         print("已取消")
-
-
-def _mask_secret(value: str) -> str:
-    """Mask a secret for on-screen previews."""
-    text = str(value or "")
-    if len(text) <= 8:
-        return "***"
-    return f"{text[:4]}…{text[-4:]}"
 
 
 def _select_model(available_models: list[str], provider: str) -> str:
@@ -219,55 +256,42 @@ def _build_config_yaml(
     Returns:
         YAML 格式的配置字符串.
     """
-    lines = [
-        "# ZeroAgent 配置文件",
-        f"# 生成时间: auto-generated",
-        "",
-        f"default_backend: default",
-        f"max_turns: 80",
-        f"workspace_dir: {workspace}",
-        f"memory_dir: ./memory",
-        f"language: auto",
-        "",
-        "llm_backends:",
-        "  default:",
-        f"    provider: {provider}",
-        f"    api_key: {api_key}",
-        f"    api_base: {api_base}",
-        f"    model: {model}",
-        "    context_window: 30000",
-        "    context_budget_tokens: null",
-        "    tool_output_max_chars: 4000",
-        "    temperature: 1.0",
-        "    stream: true",
-    ]
-    return "\n".join(lines)
+    if not provider.strip():
+        raise _MissingInput("ZA_LLM_PROVIDER")
+    if not model.strip():
+        raise _MissingInput("ZA_LLM_MODEL")
+    workspace = os.path.expanduser(workspace)
+    config = {
+        "default_backend": "default",
+        "workspace_dir": workspace,
+        "memory_dir": os.path.expanduser(os.environ.get("ZA_MEMORY_DIR") or "./memory"),
+        "sessions_dir": os.path.expanduser(
+            os.environ.get("ZA_SESSIONS_DIR") or os.path.join(workspace, "sessions")
+        ),
+        "permissions": {"mode": "ask"},
+        "llm_backends": {"default": {
+            "provider": provider,
+            "api_key": api_key,
+            "api_base": api_base,
+            "model": model,
+        }},
+    }
+    return yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
 
 
 def _write_config(content: str) -> None:
-    """将配置写入项目根目录 config.yaml.
-
-    如果已存在，先备份为 config.yaml.bak.
-
-    Args:
-        content: YAML 配置字符串.
-    """
-    config_path = str(default_config_path())
-    config_dir = os.path.dirname(config_path)
-    os.makedirs(config_dir, exist_ok=True)
-
-    # 备份已有配置
-    if os.path.isfile(config_path):
-        backup_path = config_path + ".bak"
-        try:
-            os.rename(config_path, backup_path)
-            print(f"  已有配置已备份到: {backup_path}")
-        except OSError:
-            pass
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write(content)
-
+    """Publish a complete configuration only if the destination is still free."""
+    config_path = default_config_path()
+    config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=config_path.parent, delete=False
+    )
+    try:
+        with output:
+            output.write(content)
+        os.link(output.name, config_path)
+    finally:
+        os.unlink(output.name)
     print(f"\n配置已保存到: {config_path}")
     print("使用方式: zero-agent")
 
@@ -288,4 +312,4 @@ def _prompt(text: str, default: str = "") -> str:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

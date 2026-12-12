@@ -351,9 +351,9 @@ def extract_usage_metrics(usage: Any) -> dict[str, int]:
     if usage is None or isinstance(usage, (str, bytes, int, float, bool)):
         return result
 
-    input_value, input_path = _first_usage_value_with_path(usage, _INPUT_USAGE_ALIASES)
+    input_value = _first_usage_value(usage, _INPUT_USAGE_ALIASES)
     output_value = _first_usage_value(usage, _OUTPUT_USAGE_ALIASES)
-    read_value, read_path = _first_usage_value_with_path(usage, _CACHE_READ_USAGE_ALIASES)
+    read_value = _first_usage_value(usage, _CACHE_READ_USAGE_ALIASES)
     creation_value = _first_usage_value(usage, _CACHE_CREATION_USAGE_ALIASES)
     miss_value = _first_usage_value(usage, _CACHE_MISS_USAGE_ALIASES)
     result["input_tokens"] = _usage_int(input_value)
@@ -361,13 +361,8 @@ def extract_usage_metrics(usage: Any) -> dict[str, int]:
     result["cache_read_tokens"] = _usage_int(read_value)
     result["cache_creation_tokens"] = _usage_int(creation_value)
     if miss_value is None and usage_has_cache_metrics(usage):
-        # Anthropic reports regular input separately from cache reads; OpenAI's
-        # nested cached_tokens sits inside an inclusive input total.
-        result["cache_miss_tokens"] = (
-            result["input_tokens"]
-            if input_path == ("input_tokens",)
-            and read_path == ("cache_read_input_tokens",)
-            else max(result["input_tokens"] - result["cache_read_tokens"], 0)
+        result["cache_miss_tokens"] = max(
+            prompt_total_tokens(usage, result) - result["cache_read_tokens"], 0
         )
     else:
         result["cache_miss_tokens"] = _usage_int(miss_value)
@@ -384,6 +379,8 @@ def prompt_total_tokens(usage: Any, metrics: dict[str, int]) -> int:
     """
     _, input_path = _first_usage_value_with_path(usage, _INPUT_USAGE_ALIASES)
     total = metrics["input_tokens"]
-    if input_path == ("input_tokens",):
+    if input_path == ("input_tokens",) and _first_usage_value(
+        usage, (("cache_read_input_tokens",), ("cache_creation_input_tokens",))
+    ) is not None:
         total += metrics["cache_read_tokens"] + metrics["cache_creation_tokens"]
     return total

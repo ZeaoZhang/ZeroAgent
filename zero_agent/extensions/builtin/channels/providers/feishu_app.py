@@ -1,6 +1,6 @@
 """Feishu (飞书) Bot 前端 for ZeroAgent.
 
-使用 lark-oapi SDK (WebSocket 长连接)。适配 ZeroAgent 的 AgentRunner 接口。
+使用 lark-oapi SDK (WebSocket 长连接)。通过 SessionRouter 路由会话。
 
 支持:
 - Rich card-based UI (single task status and final answer)
@@ -22,12 +22,12 @@ import queue as Q
 import re
 import sys
 import threading
+from threading import Lock
 import time
 import traceback
 import uuid
 
-from zero_agent.core.agent import ZeroAgent
-from zero_agent.runners.agent_runner import AgentRunner
+from zero_agent.extensions.builtin.channels.shared.session_router import ChannelSession, SessionRouter
 from zero_agent.extensions.builtin.channels.common import (
     AgentBotMixin,
     channel_is_linked,
@@ -41,9 +41,9 @@ from zero_agent.extensions.builtin.channels.common import (
     require_runtime,
     terminal_reply_text,
     terminal_output_text,
+    terminal_attachment_notice,
     terminal_notice,
-    resolve_output_files,
-    runner_workspace_dir,
+    output_files,
     to_allowed_set,
 )
 
@@ -99,15 +99,6 @@ _DEDUP_LOCK = threading.Lock()
 _SEEN_MESSAGES: dict = {}
 AGENT_TIMEOUT_SEC = 900
 
-TEMP_DIR = os.path.join(_PROJECT_ROOT, "temp")
-MEDIA_DIR = os.path.join(TEMP_DIR, "feishu_media")
-os.makedirs(MEDIA_DIR, exist_ok=True)
-
-# —— Agent setup ——
-za = ZeroAgent()
-runner = AgentRunner(za)
-runner.verbose = False
-
 # —— Config ——
 def _feishu_config():
     cfg = {k: v for k, v in load_keys().items() if k.startswith("fs_")}
@@ -118,8 +109,8 @@ def _feishu_config():
 
 
 APP_ID, APP_SECRET, ALLOWED_USERS, PUBLIC_ACCESS, CONFIG_PATH = _feishu_config()
+router = SessionRouter("feishu", APP_ID)
 client = None
-user_tasks: dict = {}
 app_instance = None
 
 
@@ -450,7 +441,7 @@ def _download_file_sync(message_id, file_key, resource_type="file"):
     return None, None
 
 
-def _download_and_save_media(msg_type, content_json, message_id):
+def _download_and_save_media(msg_type, content_json, message_id, session: ChannelSession):
     data, filename = None, None
     if msg_type == "image":
         image_key = content_json.get("image_key")
@@ -467,8 +458,9 @@ def _download_and_save_media(msg_type, content_json, message_id):
             if msg_type == "audio" and filename and not filename.endswith(".opus"):
                 filename = f"{filename}.opus"
     if data and filename:
-        file_path = os.path.join(MEDIA_DIR, os.path.basename(filename))
-        with open(file_path, "wb") as f:
+        filename = os.path.basename(filename)
+        file_path = os.path.join(session.media_dir, f"{uuid.uuid4().hex}_{filename}")
+        with open(file_path, "xb") as f:
             f.write(data)
         return file_path, filename
     return None, None
@@ -512,17 +504,7 @@ def _send_local_file(receive_id, file_path, receive_id_type="open_id"):
     return False
 
 
-def _send_generated_files(receive_id, raw_text, receive_id_type="open_id"):
-    files = resolve_output_files(
-        raw_text,
-        workspace_dir=runner_workspace_dir(runner),
-        fallback_dirs=(MEDIA_DIR, TEMP_DIR),
-    )
-    for file_path in files:
-        _send_local_file(receive_id, file_path, receive_id_type)
-
-
-def _build_user_message(message):
+def _build_user_message(message, session: ChannelSession):
     msg_type = message.message_type
     message_id = message.message_id
     content_json = _parse_json(message.content)
@@ -536,14 +518,14 @@ def _build_user_message(message):
         if text:
             parts.append(text)
         for image_key in image_keys:
-            file_path, filename = _download_and_save_media("image", {"image_key": image_key}, message_id)
+            file_path, filename = _download_and_save_media("image", {"image_key": image_key}, message_id, session)
             if file_path and filename:
                 parts.append(_describe_media("image", file_path, filename))
                 image_paths.append(file_path)
             else:
                 parts.append("[image: download failed]")
     elif msg_type in ("image", "audio", "file", "media"):
-        file_path, filename = _download_and_save_media(msg_type, content_json, message_id)
+        file_path, filename = _download_and_save_media(msg_type, content_json, message_id, session)
         if file_path and filename:
             parts.append(_describe_media(msg_type, file_path, filename))
             if msg_type == "image":
@@ -579,6 +561,9 @@ class _TaskCard:
         self.msg_id = None
         self.start_fallback_sent = False
         self.final_fallback_sent = False
+        self.started = False
+        self.progress_pending = False
+        self._progress_lock = Lock()
 
     def _build(self):
         els = [{"tag": "markdown", "content": f"**{self.status}**"}]
@@ -605,11 +590,20 @@ class _TaskCard:
     def start(self):
         if not self._push():
             self._fallback_text("🤔 思考中...")
+        with self._progress_lock:
+            self.started = True
+            progress_pending = self.progress_pending
+        if progress_pending:
+            self.step()
 
     def step(self):
-        if self.status == "⏳ 正在处理...":
-            return
-        self.status = "⏳ 正在处理..."
+        with self._progress_lock:
+            if not self.started:
+                self.progress_pending = True
+                return
+            if self.final is not None or self.status == "⏳ 正在处理...":
+                return
+            self.status = "⏳ 正在处理..."
         self._push()
 
     def done(self, text):
@@ -619,6 +613,7 @@ class _TaskCard:
             self._fallback_text(_display_text(text), final=True)
 
     def fail(self, msg):
+        self.final = ""
         self.status = f"❌ {msg}"
         if not self._push():
             self._fallback_text(f"❌ {msg}", final=True)
@@ -630,13 +625,10 @@ class _TaskCard:
             self._fallback_text(text, final=True)
 
 
-def _make_task_hook(card, task_id):
+def _make_task_hook(card):
     """Build a progress-only turn hook; queue terminal is authoritative."""
     def hook(ctx):
         try:
-            parent = getattr(ctx.get("self"), "parent", None)
-            if getattr(parent, "_fs_active_task_id", None) != task_id:
-                return
             if ctx.get("summary"):
                 card.step()
         except Exception as e:
@@ -655,86 +647,71 @@ class FeishuApp(AgentBotMixin):
         for part in split_text(content, self.split_limit):
             await asyncio.to_thread(send_message, rid, part, "text", False, receive_id_type)
 
-    async def send_done(self, chat_id, raw_text, *, receive_id=None, receive_id_type="open_id", **_):
+    async def send_done(self, chat_id, raw_text, *, session: ChannelSession, files=None,
+                        receive_id=None, receive_id_type="open_id", **_):
         rid = receive_id or chat_id
-        text = _display_text(raw_text)
-        await asyncio.to_thread(send_message, rid, text, "text", False, receive_id_type)
-        await asyncio.to_thread(_send_generated_files, rid, raw_text, receive_id_type)
 
-    async def run_agent(self, chat_id, text, *, receive_id=None, receive_id_type="open_id", images=None, **_):
+        def deliver():
+            with output_files(raw_text, session, files) as attachments:
+                send_message(rid, _display_text(raw_text), "text", False, receive_id_type)
+                for path in attachments:
+                    _send_local_file(rid, path, receive_id_type)
+
+        await asyncio.to_thread(deliver)
+
+    def run_agent(self, chat_id, text, *, session: ChannelSession,
+                  receive_id=None, receive_id_type="open_id", images=None, **_):
         if not channel_is_linked(self.source):
-            return None
-        if self.user_tasks:
-            await self.send_text(
-                chat_id, "当前会话已有任务在运行, 请等待完成或发送 /stop 后再试。",
-                receive_id=receive_id, receive_id_type=receive_id_type,
-            )
-            return
-        state = {"running": True}
-        self.user_tasks[chat_id] = state
-        rid = receive_id or chat_id
-        task_id = f"{chat_id}_{uuid.uuid4().hex}"
-        hook_key = f"fs_{task_id}"
-        card = _TaskCard(rid, receive_id_type)
-        terminal = None
+            return asyncio.sleep(0)
+        card = _TaskCard(receive_id or chat_id, receive_id_type)
+        dq = session.put_task(
+            text,
+            source=self.source,
+            images=images or None,
+            prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
+            on_turn=_make_task_hook(card),
+        )
+        return self._deliver_card(session, card, dq)
 
-        def _complete(raw, summary):
-            card.done(summary)
-            _send_generated_files(rid, raw, receive_id_type=receive_id_type)
+    async def _deliver_card(self, session, card, dq):
+        def complete(item):
+            raw = terminal_output_text(item)
+            with output_files(raw, session, item.get("files", ())) as attachments:
+                body = terminal_reply_text(item) or _display_text(raw)
+                if notice := terminal_attachment_notice(item):
+                    body += f"\n\n{notice}"
+                card.done(body)
+                for path in attachments:
+                    _send_local_file(card.rid, path, card.rtype)
 
+        start = time.monotonic()
         try:
             await asyncio.to_thread(card.start)
-            za._turn_end_hooks[hook_key] = _make_task_hook(card, task_id)
-            za._fs_active_task_id = task_id
-            dq = runner.put_task(
-                text,
-                source=self.source,
-                images=images or None,
-                prompt_capabilities=(PROMPT_CAPABILITY_FILE_DELIVERY,),
-            )
-            start = time.time()
-            while state["running"]:
+            while True:
                 try:
                     item = await asyncio.to_thread(dq.get, True, 1)
                 except Q.Empty:
                     item = None
                 if item and item.get("type") == "terminal":
-                    terminal = item
                     status = item.get("status")
                     if status == "completed":
-                        await asyncio.to_thread(
-                            _complete,
-                            terminal_output_text(item),
-                            terminal_reply_text(item)
-                            or _display_text(terminal_output_text(item)),
-                        )
+                        await asyncio.to_thread(complete, item)
                     else:
                         await asyncio.to_thread(card.terminal, terminal_notice(item))
                     break
-                if time.time() - start > AGENT_TIMEOUT_SEC:
-                    runner.abort()
+                if time.monotonic() - start > AGENT_TIMEOUT_SEC:
+                    session.abort()
                     await asyncio.to_thread(card.fail, "任务超时")
                     break
-            if not state["running"] and terminal is None:
-                runner.abort()
-                await asyncio.to_thread(card.terminal, "⏹️ 已停止")
         except Exception as e:
             traceback.print_exc()
             await asyncio.to_thread(card.fail, f"错误: {e}")
-        finally:
-            if getattr(za, "_fs_active_task_id", None) == task_id:
-                try:
-                    delattr(za, "_fs_active_task_id")
-                except AttributeError:
-                    pass
-            za._turn_end_hooks.pop(hook_key, None)
-            self.user_tasks.pop(chat_id, None)
 
 
 def get_app():
     global app_instance
     if app_instance is None:
-        app_instance = FeishuApp(runner, user_tasks)
+        app_instance = FeishuApp(router, {})
     return app_instance
 
 
@@ -750,9 +727,10 @@ def check_config(init_agent=False):
         "ready": bool(app_id and app_secret),
     }
     if init_agent:
-        result["agent_ready"] = True
-        result["llm_count"] = len(runner.list_llms())
-        result["current_llm"] = runner.get_llm_name() if runner.llmclient else ""
+        llms = router.list_llms()
+        result["agent_ready"] = bool(router.llmclient)
+        result["llm_count"] = len(llms)
+        result["current_llm"] = next((name for _, name, active in llms if active), "")
     return result
 
 
@@ -766,20 +744,24 @@ def _run_async(coro):
 def handle_message(data):
     if not channel_is_linked("feishu"):
         return
-    event, message, sender = data.event, data.event.message, data.event.sender
+    message, sender = data.event.message, data.event.sender
     message_id = getattr(message, "message_id", "") or ""
+    open_id = sender.sender_id.open_id
+    chat_id = getattr(message, "chat_id", None)
+    if not open_id or (not PUBLIC_ACCESS and open_id not in ALLOWED_USERS):
+        print(f"未授权用户: {open_id}")
+        return
+    group = getattr(message, "chat_type", "") != "p2p"
+    if group and (not chat_id or not group_chats_allowed()):
+        print(f"忽略群聊消息: {chat_id}")
+        return
     if not _claim_message_once(message_id):
         print(f"忽略重复飞书消息: {message_id}")
         return
-    open_id = sender.sender_id.open_id
-    chat_id = message.chat_id
-    if not PUBLIC_ACCESS and open_id not in ALLOWED_USERS:
-        print(f"未授权用户: {open_id}")
-        return
-    if getattr(message, "chat_type", "") != "p2p" and not group_chats_allowed():
-        print(f"忽略群聊消息: {chat_id}")
-        return
-    user_input, image_paths = _build_user_message(message)
+    receive_id = chat_id or open_id
+    receive_id_type = "chat_id" if chat_id else "open_id"
+    session = router.bind(receive_id, open_id, group=group, message_id=message_id)
+    user_input, image_paths = _build_user_message(message, session)
     if not user_input:
         if chat_id:
             send_message(chat_id, f"⚠️ 暂不支持处理此类飞书消息：{message.message_type}", receive_id_type="chat_id")
@@ -787,28 +769,23 @@ def handle_message(data):
             send_message(open_id, f"⚠️ 暂不支持处理此类飞书消息：{message.message_type}")
         return
     print(f"收到消息 [{open_id}] ({message.message_type}, {len(image_paths)} images): {user_input[:200]}")
-    receive_id = chat_id or open_id
-    receive_id_type = "chat_id" if chat_id else "open_id"
-    chat_key = receive_id
-    if message.message_type == "text" and user_input.startswith("/"):
-        threading.Thread(
-            target=_run_async,
-            args=(get_app().handle_command(chat_key, user_input, receive_id=receive_id, receive_id_type=receive_id_type),),
-            daemon=True,
-        ).start()
-        return
-    threading.Thread(
-        target=_run_async,
-        args=(get_app().run_agent(chat_key, user_input, receive_id=receive_id, receive_id_type=receive_id_type, images=image_paths),),
-        daemon=True,
-    ).start()
+    command = user_input.split(maxsplit=1)[0].lower()
+    if (message.message_type == "text" and command.startswith("/")
+            and command not in {"/reply", "/review"}):
+        coro = get_app().handle_command(
+            receive_id, user_input, session=session, receive_id_type=receive_id_type,
+        )
+    else:
+        coro = get_app().run_agent(
+            receive_id, user_input, session=session, receive_id_type=receive_id_type, images=image_paths,
+        )
+    threading.Thread(target=_run_async, args=(coro,), daemon=True).start()
 
 
 def main():
-    global client, APP_ID, APP_SECRET, ALLOWED_USERS, PUBLIC_ACCESS, CONFIG_PATH
-    APP_ID, APP_SECRET, ALLOWED_USERS, PUBLIC_ACCESS, CONFIG_PATH = _feishu_config()
+    global client
     require_runtime(
-        runner,
+        router,
         "Feishu",
         fs_app_id=APP_ID,
         fs_app_secret=APP_SECRET,

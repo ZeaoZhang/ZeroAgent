@@ -20,11 +20,17 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sqlite3
+import stat
+import threading
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from pathlib import Path
+from typing import Iterable, Iterator, Optional
+
+from zero_agent.memory import journal
 
 _SCOPES = ("global", "project", "task", "project_task")
 _SCOPE_ALIASES = {
@@ -214,6 +220,48 @@ def normalize_source(source: str) -> str:
     return text.replace("\x00", "")
 
 
+_MODE_LOCK = threading.Lock()
+
+
+def _restrict_storage(path: str, *, create: bool = False) -> None:
+    # Opening and closing a DB descriptor here could release POSIX record
+    # locks held by a SQLite connection elsewhere in this process.
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            return
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
+        info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("preferences storage must be a regular unlinked file")
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
+        os.chmod(path, 0o600, follow_symlinks=False)
+    elif os.name == "nt":
+        from zero_agent.memory._windows_privacy import require_private_acl
+
+        require_private_acl(path)
+
+
+def _open_private(path: str, flags: int) -> int:
+    if os.path.islink(path):
+        raise ValueError("preferences storage must not be a symlink")
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("preferences storage must be a regular unlinked file")
+        if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 class PreferenceStore:
     """SQLite 偏好规则表；所有写操作在 ``BEGIN IMMEDIATE`` 中做 CAS."""
 
@@ -223,6 +271,15 @@ class PreferenceStore:
 
     def _connect(self) -> sqlite3.Connection:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with _MODE_LOCK:
+            if os.name == "nt":
+                from zero_agent.memory._windows_privacy import require_private_acl
+
+                require_private_acl(os.path.dirname(self.path), directory=True)
+            _restrict_storage(self.path, create=True)
+            for suffix in ("-journal", "-wal", "-shm"):
+                with contextlib.suppress(FileNotFoundError):
+                    _restrict_storage(self.path + suffix)
         conn = sqlite3.connect(self.path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 10000")
@@ -232,8 +289,101 @@ class PreferenceStore:
         if self._schema_ready:
             return
         with contextlib.closing(self._connect()) as conn:
-            conn.executescript(_SCHEMA)
+            conn.executescript(_SCHEMA + journal.SCHEMA)
         self._schema_ready = True
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialize all memory writers, including other processes and managers."""
+        self.ensure_schema()
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    @contextlib.contextmanager
+    def file_lock(self) -> Iterator[None]:
+        """Exclude memory file writers without opening or modifying SQLite."""
+        root = Path(self.path).parent
+        root.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            from zero_agent.memory._windows_privacy import require_private_acl
+
+            require_private_acl(str(root), directory=True)
+        lock_path = str(root / ".memory-edits.lock")
+        lock = _open_private(lock_path, os.O_RDWR | os.O_CREAT)
+        try:
+            if os.name == "nt":
+                require_private_acl(lock_path)
+                import msvcrt
+
+                msvcrt.locking(lock, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock)
+
+    @contextlib.contextmanager
+    def file_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Keep other file writers out between the prepare and finalize commits."""
+        root = Path(self.path).parent
+        with self.file_lock(), self.transaction() as conn:
+            journal.recover(conn, root)
+            yield conn
+
+    @contextlib.contextmanager
+    def _open_history(self) -> Iterator[sqlite3.Connection]:
+        path = Path(self.path)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            item = Path(str(path) + suffix)
+            try:
+                info = item.lstat()
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("preferences storage must be a regular unlinked file")
+        # SQLite's read-only mode can create WAL/SHM files in a writable
+        # directory. Use it only for a live WAL with its shared index present.
+        # Immutable readers can read an orphaned WAL using an in-memory index.
+        live_wal = Path(self.path + "-wal").exists() and Path(self.path + "-shm").exists()
+        rollback_journal = Path(self.path + "-journal").exists()
+        # When the WAL is present but its index is absent, an immutable open
+        # uses SQLite's private read-only recovery instead of creating files.
+        uri = path.as_uri() + ("?mode=ro" if live_wal or rollback_journal else "?mode=ro&immutable=1")
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+
+    def read_history(self, limit: int) -> list[dict]:
+        """Read the published journal without initialization or recovery."""
+        path = Path(self.path)
+        if not os.path.lexists(path):
+            return []
+        with self._open_history() as conn, conn:
+            conn.execute("BEGIN")
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_changes'",
+            ).fetchone() is None:
+                return []
+            rows = journal.history(conn, limit)
+            pending = (
+                {row[0] for row in conn.execute("SELECT target FROM memory_pending")}
+                if journal.has_pending_edits(conn) else set()
+            )
+            for row in rows:
+                target = row["path"]
+                if row["undoable"] and target in journal.FILES:
+                    try:
+                        row["undoable"] = (
+                            target not in pending and journal.read_file(path.parent / target) == row["after"]
+                        )
+                    except (ValueError, OSError):
+                        row["undoable"] = False
+            return rows
 
     def _rows(self, where: str = "", params: Iterable = ()) -> list[Preference]:
         if not os.path.exists(self.path):
@@ -299,23 +449,43 @@ class PreferenceStore:
         source: str = "",
         now: Optional[float] = None,
     ) -> Preference:
-        scope_name, pid, kind, token = normalize_scope(scope, project_id, task_kind)
-        key_text = normalize_key(key)
-        value_text = normalize_value(value)
-        source_text = normalize_source(source)
-        timestamp = time.time() if now is None else float(now)
+        scope_name, pid, kind, _ = normalize_scope(scope, project_id, task_kind)
+        identity = scope_name, pid, kind, normalize_key(key)
+        with self.transaction() as db:
+            return self._change(
+                db, identity, normalize_value(value), expected_revision,
+                normalize_source(source), now=now,
+            )
 
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT revision FROM preferences "
-                "WHERE scope = ? AND project_id = ? AND task_kind = ? AND key = ?",
-                (scope_name, pid, kind, key_text),
-            ).fetchone()
-            current_revision = None if row is None else int(row["revision"])
-            _check_expected(token, key_text, expected_revision, current_revision)
+    def _change(
+        self, conn: sqlite3.Connection, identity: tuple[str, str, str, str],
+        value: str | None, expected_revision: int | None, source: str, *,
+        now: float | None = None, undo: sqlite3.Row | None = None,
+    ) -> Preference:
+        scope_name, pid, kind, key_text = identity
+        token = normalize_scope(scope_name, pid, kind)[3]
+        row = conn.execute(
+            "SELECT * FROM preferences WHERE scope = ? AND project_id = ? "
+            "AND task_kind = ? AND key = ?", identity,
+        ).fetchone()
+        previous = _row_to_preference(row) if row else None
+        current = previous.value if previous else None
+        if undo is not None and current != undo["after"]:
+            raise ValueError("preference conflict: current value changed")
+        if value is None and not previous:
+            raise PreferenceNotFound(token, key_text)
+        _check_expected(token, key_text, expected_revision, previous.revision if previous else None)
+        if value is None:
+            conn.execute(
+                "DELETE FROM preferences WHERE scope = ? AND project_id = ? "
+                "AND task_kind = ? AND key = ?", identity,
+            )
+            result = previous
+            revision = 0
+        else:
+            timestamp = time.time() if now is None else float(now)
             revision = _next_counter(conn, "revision_seq")
+            source_text = undo["previous_source"] if undo is not None else source
             conn.execute(
                 "INSERT INTO preferences "
                 "(scope, project_id, task_kind, key, value, revision, source, updated_at) "
@@ -323,28 +493,22 @@ class PreferenceStore:
                 "ON CONFLICT(scope, project_id, task_kind, key) DO UPDATE SET "
                 "value = excluded.value, revision = excluded.revision, "
                 "source = excluded.source, updated_at = excluded.updated_at",
-                (
-                    scope_name, pid, kind, key_text, value_text,
-                    revision, source_text, timestamp,
-                ),
+                (*identity, value, revision, source_text, timestamp),
             )
-            conn.commit()
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            conn.close()
-        return Preference(
-            scope=scope_name,
-            project_id=pid,
-            task_kind=kind,
-            key=key_text,
-            value=value_text,
-            revision=revision,
-            source=source_text,
-            updated_at=timestamp,
+            result = Preference(*identity, value, revision, source_text, timestamp)
+        task_id = undo["task_id"] if undo is not None else _source_task(source)
+        journal.record(
+            conn, json.dumps(identity, ensure_ascii=False), f"preference:{token}/{key_text}",
+            current, value, source, task_id, revision=revision,
+            previous_source=previous.source if previous else "",
         )
+        return result
+
+    def undo(self, db: sqlite3.Connection, change: sqlite3.Row) -> None:
+        """Restore a checked journal head in the caller's write transaction."""
+        scope, project, task, key = json.loads(change["target"])
+        self._change(db, (scope, project, task, key), change["before"],
+                     change["revision"], "undo", undo=change)
 
     def withdraw(
         self,
@@ -354,45 +518,12 @@ class PreferenceStore:
         task_kind: str,
         key: str,
         expected_revision: Optional[int] = None,
+        source: str = "desktop",
     ) -> Preference:
-        scope_name, pid, kind, token = normalize_scope(scope, project_id, task_kind)
-        key_text = normalize_key(key)
-
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT value, revision, source, updated_at FROM preferences "
-                "WHERE scope = ? AND project_id = ? AND task_kind = ? AND key = ?",
-                (scope_name, pid, kind, key_text),
-            ).fetchone()
-            if row is None:
-                raise PreferenceNotFound(token, key_text)
-            current_revision = int(row["revision"])
-            _check_expected(token, key_text, expected_revision, current_revision)
-            conn.execute(
-                "DELETE FROM preferences "
-                "WHERE scope = ? AND project_id = ? AND task_kind = ? AND key = ?",
-                (scope_name, pid, kind, key_text),
-            )
-            conn.commit()
-            removed = Preference(
-                scope=scope_name,
-                project_id=pid,
-                task_kind=kind,
-                key=key_text,
-                value=str(row["value"]),
-                revision=current_revision,
-                source=str(row["source"]),
-                updated_at=float(row["updated_at"]),
-            )
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            conn.close()
-        return removed
+        scope_name, pid, kind, _ = normalize_scope(scope, project_id, task_kind)
+        identity = scope_name, pid, kind, normalize_key(key)
+        with self.transaction() as db:
+            return self._change(db, identity, None, expected_revision, normalize_source(source))
 
     def withdraw_scope(
         self,
@@ -401,6 +532,7 @@ class PreferenceStore:
         project_id: str,
         task_kind: str,
         keep: Iterable[str] = (),
+        source: str = "desktop",
     ) -> list[Preference]:
         """Remove every rule in one exact scope except explicitly kept keys.
 
@@ -410,12 +542,10 @@ class PreferenceStore:
         """
         scope_name, pid, kind, token = normalize_scope(scope, project_id, task_kind)
         kept = {normalize_key(key) for key in keep}
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.transaction() as conn:
             rows = conn.execute(
                 "SELECT scope, project_id, task_kind, key, value, revision, source, updated_at "
-                "FROM preferences WHERE scope = ? AND project_id = ? AND task_kind = ?",
+                "FROM preferences WHERE scope = ? AND project_id = ? AND task_kind = ? ORDER BY key",
                 (scope_name, pid, kind),
             ).fetchall()
             removed = [_row_to_preference(row) for row in rows if row["key"] not in kept]
@@ -426,40 +556,18 @@ class PreferenceStore:
                 "AND task_kind = ? AND key = ?",
                 [(scope_name, pid, kind, pref.key) for pref in removed],
             )
-            conn.commit()
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            conn.close()
+            for pref in removed:
+                identity = (scope_name, pid, kind, pref.key)
+                journal.record(
+                    conn, json.dumps(identity, ensure_ascii=False), f"preference:{token}/{pref.key}",
+                    pref.value, None, source, _source_task(source), revision=0,
+                    previous_source=pref.source,
+                )
         return removed
 
-    # ——— profile revision ledger ———
-    def read_counter(self, name: str) -> int:
-        if not os.path.exists(self.path):
-            return 0
-        self.ensure_schema()
-        with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (name,),
-            ).fetchone()
-        return 0 if row is None else int(row["value"])
 
-    def bump_counter(self, name: str) -> int:
-        self.ensure_schema()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            value = _next_counter(conn, name)
-            conn.commit()
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            conn.close()
-        return value
+def _source_task(source: str) -> str:
+    return source.removeprefix("agent:") if source.startswith("agent:") else ""
 
 
 def _next_counter(conn: sqlite3.Connection, name: str) -> int:

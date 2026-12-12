@@ -329,7 +329,7 @@ class TestReflectRunnerLifecycle:
 class TestSubAgentLaunchWritingInputTxt:
     """SubAgentManager._launch() writes input.txt and uses --nobg -q command."""
 
-    def test_launch_writes_input_txt_and_nobg_command(self, tmp_path) -> None:
+    def test_launch_writes_input_txt_and_nobg_command(self, tmp_path, monkeypatch) -> None:
         """_launch() writes input.txt (not input.md) and command includes --nobg."""
         import shutil
         from zero_agent.reflect.subagent import SubAgentManager, SubAgentTask
@@ -338,6 +338,7 @@ class TestSubAgentLaunchWritingInputTxt:
         task = SubAgentTask(task_id="t1", prompt="hello", io_dir=str(tmp_path))
 
         # Force zero-agent not found to test fallback command
+        monkeypatch.setattr(sys, "prefix", sys.base_prefix)
         orig_which = shutil.which
         shutil.which = lambda name: None
 
@@ -372,23 +373,24 @@ class TestSubAgentLaunchWritingInputTxt:
         assert not (tmp_path / "input.md").exists()
         assert (tmp_path / "input.txt").read_text() == "hello"
 
-        # Command includes --nobg and -m zero_agent.runners.cli fallback
+        # The selected package and interpreter stay pinned across relaunch.
         assert len(captured_cmd) == 1
         cmd = captured_cmd[0]
-        assert "-m" in cmd
+        assert cmd[:3] == [sys.executable, "-I", "-c"]
         assert "zero_agent.runners.cli" in cmd
         assert "--task" in cmd
         assert "--nobg" in cmd
         assert "-q" in cmd
 
-    def test_launch_uses_zero_agent_bin_when_found(self, tmp_path) -> None:
-        """When zero-agent is found, command starts with the bin path."""
+    def test_launch_keeps_selected_interpreter_despite_path_binary(self, tmp_path, monkeypatch) -> None:
+        """An unrelated executable on PATH cannot replace the owning release."""
         import shutil
         from zero_agent.reflect.subagent import SubAgentManager, SubAgentTask
 
         manager = SubAgentManager()
         task = SubAgentTask(task_id="t2", prompt="hi", io_dir=str(tmp_path))
 
+        monkeypatch.setattr(sys, "prefix", sys.base_prefix)
         orig_which = shutil.which
         shutil.which = lambda name: "/usr/local/bin/zero-agent" if name == "zero-agent" else None
 
@@ -418,10 +420,11 @@ class TestSubAgentLaunchWritingInputTxt:
             _sp.Popen = orig_popen_obj
 
         cmd = captured_cmd[0]
-        assert cmd[0] == "/usr/local/bin/zero-agent"
+        assert cmd[:3] == [sys.executable, "-I", "-c"]
+        assert "zero_agent.runners.cli" in cmd
         assert "--nobg" in cmd
         assert "-q" in cmd
-        assert "-m" not in cmd  # No module fallback when bin found
+        assert "/usr/local/bin/zero-agent" not in cmd
 
     def test_collect_result_prefers_output_txt(self, tmp_path) -> None:
         """_collect_result reads output.txt first, then output.md."""

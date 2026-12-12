@@ -16,6 +16,7 @@ These tests lock the evidence and control semantics:
   semantics are preserved.
 """
 
+import hashlib
 from typing import Any, Generator
 
 import pytest
@@ -127,6 +128,9 @@ def test_draft_delivery_checks_bound_path_and_format(tmp_path, mock_config) -> N
     dispatch("file_write", path="report.json", content='{"week": 2}')
     assert dispatch("complete_task", answer="Saved report", evidence_refs=[4]).action is StepAction.REQUEST_COMPLETION
     assert handler.completion_certificate.verified_artifacts == (str(tmp_path / "report.json"),)
+    assert handler.completion_certificate.artifact_digests == {
+        str(tmp_path / "report.json"): hashlib.sha256((tmp_path / "report.json").read_bytes()).hexdigest()
+    }
 
 
 def test_declared_execute_plain_result_is_successful_evidence(

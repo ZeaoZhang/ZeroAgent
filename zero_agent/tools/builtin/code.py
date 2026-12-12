@@ -23,7 +23,23 @@ from zero_agent.core.safety import command_denial
 from zero_agent.core.types import StepAction, StepOutcome
 from zero_agent.tools.registry import ToolRegistry
 from zero_agent.utils.files import expand_tool_path, project_root, resolve_workspace_path
+from zero_agent.utils.subagent_registry import (
+    DEADLINE_ENV,
+    EXIT_AFTER_ROUND_ENV,
+    MANAGED_AGENT_ID_ENV,
+    NAMESPACE_LEASES_ENV,
+    PARENT_AGENT_ID_ENV,
+    REGISTRY_ENV,
+    SESSION_ID_ENV,
+    STRICT_FUNC_ENV,
+    WORKER_RESULT_ENV,
+    WorkerLifetime,
+    new_worker_group,
+    scheduled_child_scope,
+    signal_owned_worker,
+)
 from zero_agent.utils.text import smart_format
+from zero_agent.utils.upgrade import pinned_module_argv
 
 
 _logger = logging.getLogger("zero_agent.tools.code")
@@ -153,17 +169,23 @@ def code_run(
                 full_stdout.append(line)
         except Exception:
             pass
+        finally:
+            proc.stdout.close()
 
-    def _spawn(argv: List[str]) -> subprocess.Popen:
+    child_env = os.environ.copy() if env is None else env.copy()
+    own_group = new_worker_group(child_env)
+
+    def _spawn(argv: List[str], stdout=subprocess.PIPE) -> subprocess.Popen:
         return subprocess.Popen(
             argv,
-            stdout=subprocess.PIPE,
+            stdout=stdout,
             stderr=subprocess.STDOUT,
             bufsize=0,
             cwd=cwd,
             startupinfo=startupinfo,
             creationflags=creationflags,
-            env=env,
+            start_new_session=own_group,
+            env=child_env,
         )
 
     original_cmd = cmd
@@ -194,6 +216,8 @@ def code_run(
         _logger.debug("sandbox active (writable: %s)", ", ".join(roots))
 
     process = None
+    lifetime = None
+    namespace = None
     try:
         if requested_mode in {"macos", "linux"} and not sandbox_applied:
             # An explicit platform sandbox is a contract: never silently run
@@ -204,35 +228,86 @@ def code_run(
                 "msg": f"sandbox {requested_mode} unavailable: {sandbox_reason}",
                 "exit_code": None,
             }
+        lifetime = WorkerLifetime()
+        lifetime.extend(child_env)
+        if sandbox_applied and cmd[0] == "bwrap" and "--unshare-pid" in cmd:
+            namespace = tempfile.TemporaryDirectory(prefix="za-namespace-")
+            parent_namespace = child_env.get(NAMESPACE_LEASES_ENV)
+            child_env[NAMESPACE_LEASES_ENV] = namespace.name
+            anchor = pinned_module_argv("zero_agent.utils.subagent_registry", namespace.name, *original_cmd)
+            cmd = [*cmd[:-len(original_cmd)], *anchor]
         try:
-            process = _spawn(cmd)
+            if namespace is None:
+                process = _spawn(cmd)
+            else:
+                with open(os.path.join(namespace.name, "stdout"), "wb") as output:
+                    process = _spawn(cmd, output)
         except (OSError, ValueError):
             if not sandbox_applied or requested_mode != "auto":
                 raise
             # auto 模式下沙箱不可用：明确告警后回退为原始命令
             yield "[Sandbox] 沙箱启动失败，回退为直接执行\n"
-            process = _spawn(original_cmd)
-        start_t = time.time()
-        reader_thread = threading.Thread(
-            target=_stream_reader, args=(process,), daemon=True,
-        )
-        reader_thread.start()
-
-        while reader_thread.is_alive():
-            is_timeout = time.time() - start_t > timeout
-            should_stop = stop_signal and stop_signal[0] if stop_signal else False
-            if is_timeout or should_stop:
-                process.kill()
-                if is_timeout:
-                    full_stdout.append("\n[Timeout Error] 超时强制终止")
+            if namespace is not None:
+                namespace.cleanup()
+                namespace = None
+                if parent_namespace:
+                    child_env[NAMESPACE_LEASES_ENV] = parent_namespace
                 else:
-                    full_stdout.append("\n[Stopped] 用户强制终止")
+                    child_env.pop(NAMESPACE_LEASES_ENV, None)
+            process = _spawn(original_cmd)
+        deadline = time.monotonic() + timeout
+        reader_thread = None
+        if namespace is None:
+            reader_thread = threading.Thread(
+                target=_stream_reader, args=(process,), daemon=True,
+            )
+            reader_thread.start()
+        interrupted = False
+
+        # Keep the group leader unreaped while descendants can still be
+        # holding stdout open. Cancellation then has a stable group identity.
+        while True:
+            remaining = deadline - time.monotonic()
+            should_stop = bool(stop_signal and stop_signal[0])
+            if remaining <= 0 or should_stop:
+                interrupted = True
+                lifetime.close()
+                signal_owned_worker(process, own_group, force=True)
+                exit_code = process.wait(timeout=1)
+                if reader_thread is not None:
+                    reader_thread.join(timeout=1)
+                full_stdout.append(
+                    "\n[Timeout Error] 超时强制终止" if remaining <= 0
+                    else "\n[Stopped] 用户强制终止"
+                )
+                if os.name != "posix":
+                    full_stdout.append("\nOnly the direct process was terminated.")
                 break
-            time.sleep(1)
+            interval = min(0.1, remaining)
+            if namespace is not None:
+                # The sandbox wrapper can remain alive after the script has
+                # returned to preserve the namespace of background workers.
+                try:
+                    with open(os.path.join(namespace.name, "exit"), encoding="ascii") as result:
+                        exit_code = int(result.read())
+                except FileNotFoundError:
+                    try:
+                        exit_code = process.wait(timeout=interval)
+                    except subprocess.TimeoutExpired:
+                        continue
+                break
+            if reader_thread.is_alive():
+                reader_thread.join(timeout=interval)
+            else:
+                try:
+                    exit_code = process.wait(timeout=interval)
+                except subprocess.TimeoutExpired:
+                    continue
+                break
 
-        reader_thread.join(timeout=1)
-        exit_code = process.poll()
-
+        if namespace is not None:
+            with open(os.path.join(namespace.name, "stdout"), encoding="utf-8", errors="replace") as output:
+                full_stdout.insert(0, output.read())
         stdout_str = "".join(full_stdout)
 
         # 处理过长输出中的反引号（防止 markdown 代码块解析异常）
@@ -243,12 +318,19 @@ def code_run(
             output_snippet,
         )
 
-        status = "success" if exit_code == 0 else "error"
-        status_icon = "OK" if exit_code == 0 else "ERR"
-        yield f"[Status] {status_icon} Exit Code: {exit_code}\n[Stdout]\n{output_snippet}\n"
+        status = "success" if exit_code == 0 and not interrupted else "error"
+        lifetime.close(handoff=status == "success")
+        if status == "success" and namespace is not None and process.returncode is None:
+            def reap_namespace(proc, directory):
+                try:
+                    proc.wait()
+                finally:
+                    directory.cleanup()
 
-        if process.stdout:
-            threading.Thread(target=process.stdout.close, daemon=True).start()
+            threading.Thread(target=reap_namespace, args=(process, namespace), daemon=True).start()
+            process = namespace = None
+        status_icon = "OK" if status == "success" else "ERR"
+        yield f"[Status] {status_icon} Exit Code: {exit_code}\n[Stdout]\n{output_snippet}\n"
 
         return {
             "status": status,
@@ -256,10 +338,15 @@ def code_run(
             "exit_code": exit_code,
         }
     except Exception as e:
-        if process is not None:
-            process.kill()
         return {"status": "error", "msg": str(e)}
     finally:
+        if lifetime is not None:
+            lifetime.close()
+        if process is not None and process.returncode is None:
+            signal_owned_worker(process, own_group, force=True)
+            process.wait(timeout=1)
+        if namespace is not None:
+            namespace.cleanup()
         if code_type in ("python", "py") and tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
 
@@ -419,20 +506,35 @@ def _make_code_run_handler(config: AgentConfig):
         subprocess_env = os.environ.copy()
         subprocess_env["ZA_PROJECT_ROOT"] = project_root()
         subprocess_env["ZA_WORKSPACE_DIR"] = workspace_root
-        registry_path = getattr(config, "_desktop_subagent_registry_path", None)
-        if registry_path:
-            from zero_agent.utils.subagent_registry import (
-                PARENT_AGENT_ID_ENV,
-                REGISTRY_ENV,
-                SESSION_ID_ENV,
-            )
-
-            subprocess_env[REGISTRY_ENV] = str(registry_path)
+        scheduled = scheduled_child_scope.get()
+        if scheduled:
+            scheduled.lifetime.extend(subprocess_env)
+        deadline = scheduled.deadline if scheduled else getattr(config, "_scheduled_deadline", None)
+        if deadline is not None:
+            inherited = subprocess_env.get(DEADLINE_ENV)
+            if inherited:
+                deadline = min(deadline, float(inherited))
+            subprocess_env[DEADLINE_ENV] = str(deadline)
+        registry_path = (
+            scheduled.registry_path if scheduled and scheduled.registry_path
+            else getattr(config, "_desktop_subagent_registry_path", None)
+        )
+        # A new launch is a child, not a second instance of the managed
+        # worker. Its time ceiling still applies to nested managers.
+        managed_id = subprocess_env.pop(MANAGED_AGENT_ID_ENV, "")
+        subprocess_env.pop(WORKER_RESULT_ENV, None)
+        subprocess_env.pop(STRICT_FUNC_ENV, None)
+        if managed_id:
+            subprocess_env.pop(EXIT_AFTER_ROUND_ENV, None)
+        if registry_path or managed_id:
+            subprocess_env[REGISTRY_ENV] = str(registry_path or "")
             subprocess_env[SESSION_ID_ENV] = str(
-                getattr(config, "_desktop_session_id", "") or ""
+                scheduled.session_id if scheduled and scheduled.registry_path
+                else getattr(config, "_desktop_session_id", "") or ""
             )
             subprocess_env[PARENT_AGENT_ID_ENV] = str(
-                getattr(config, "_desktop_agent_id", "") or ""
+                scheduled.parent_id if scheduled and scheduled.registry_path
+                else getattr(config, "_desktop_agent_id", "") or managed_id
             )
 
         try:
@@ -443,6 +545,8 @@ def _make_code_run_handler(config: AgentConfig):
             sandbox_mode = ""
 
         extra_roots = list(getattr(config, "extra_write_roots", []) or [])
+        if registry_path:
+            extra_roots.append(os.path.dirname(os.path.abspath(registry_path)))
         # 项目 temp/ 是 autonomous 助手（TODO.txt / autonomous_reports/）的固定落盘
         # 位置，但它在沙箱可写根（workspace）之外，导致 code_run 里写报告直接 EPERM。
         # 这里把 <project>/temp 作为默认可写根放行（不改 config，保持配置语义简单）。

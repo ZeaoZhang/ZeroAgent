@@ -138,6 +138,15 @@ def list_scheduler_tasks() -> list[dict]:
     return scheduler_cmd.list_scheduler_tasks()
 
 
+def scheduler_run_command(args_text: str) -> tuple[bool, str]:
+    """Run a scheduler history or reconciliation command, not an agent prompt."""
+    from zero_agent.frontends.commands import scheduler_cmd
+
+    parts = args_text.split(maxsplit=1)
+    action = parts[0].lower() if parts else ""
+    return scheduler_cmd.handle_run_command(action, parts[1] if len(parts) == 2 else "")
+
+
 def list_waiting_tasks() -> list[dict]:
     """Return blocked scheduled runs awaiting a human reply."""
 
@@ -273,7 +282,7 @@ PALETTE_ENTRIES: list[tuple[str, str, str]] = [
     ("/morphling", "[target]", "启用 Morphling 蒸馏外部能力"),
     ("/goal", "[goal]", "进入 Goal 模式（需 condition 约束）"),
     ("/hive", "[target]", "进入 Hive 多 worker 协作模式"),
-    ("/scheduler", "", "启动或查看 reflect scheduler"),
+    ("/scheduler", "[start|reply|runs|resolve]", "启动调度器、查看运行记录或人工核对投递结果"),
     ("/resume", "", "列出并恢复任意历史会话"),
 ]
 

@@ -36,6 +36,7 @@ __all__ = [
     "channel_settings_path",
     "get_channel_settings",
     "is_channel_linked",
+    "is_channel_linked_for_delivery",
     "set_channel_linked",
     "missing_configuration",
     "channel_is_configured",
@@ -78,9 +79,13 @@ def _read_raw_settings() -> dict:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError("Invalid channel settings")
+    return data
 
 
 def _normalise_settings(data: Mapping) -> dict[str, dict[str, bool]]:
@@ -96,7 +101,10 @@ def get_channel_settings() -> dict[str, dict[str, bool]]:
     """Read valid persisted settings without applying implicit defaults."""
 
     with _SETTINGS_LOCK:
-        return _normalise_settings(_read_raw_settings())
+        try:
+            return _normalise_settings(_read_raw_settings())
+        except (OSError, ValueError, TypeError):
+            return {}
 
 
 def is_channel_linked(channel_id: str) -> bool:
@@ -110,6 +118,19 @@ def is_channel_linked(channel_id: str) -> bool:
     return get_channel_settings().get(definition.id, {"linked": True})["linked"]
 
 
+def is_channel_linked_for_delivery(channel_id: str) -> bool:
+    """Honor the default only for unset links; surface unreadable or invalid settings."""
+    definition = channel_definition(channel_id)
+    with _SETTINGS_LOCK:
+        data = _read_raw_settings()
+    if definition.id not in data:
+        return True
+    value = data[definition.id]
+    if not isinstance(value, dict) or not isinstance(value.get("linked"), bool):
+        raise ValueError("Invalid channel link setting")
+    return value["linked"]
+
+
 def set_channel_linked(channel_id: str, linked: bool) -> dict[str, dict[str, bool]]:
     """Persist one channel's App-link flag and return the normalized snapshot."""
 
@@ -118,8 +139,12 @@ def set_channel_linked(channel_id: str, linked: bool) -> dict[str, dict[str, boo
         raise TypeError("linked must be a bool")
 
     with _SETTINGS_LOCK:
-        settings = get_channel_settings()
-        settings[definition.id] = {"linked": linked}
+        settings = _read_raw_settings()
+        current = settings.get(definition.id)
+        if isinstance(current, dict):
+            current["linked"] = linked
+        else:
+            settings[definition.id] = {"linked": linked}
         path = channel_settings_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_name = ""
@@ -145,7 +170,7 @@ def set_channel_linked(channel_id: str, linked: bool) -> dict[str, dict[str, boo
                 except OSError:
                     pass
             raise
-        return settings
+        return _normalise_settings(settings)
 
 
 def _wechat_token_present() -> bool:

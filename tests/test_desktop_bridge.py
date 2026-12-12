@@ -524,6 +524,7 @@ def test_session_token_usage_has_cache_fields_and_typed_persisted_defaults() -> 
         "input": 0,
         "output": 0,
         "total": 0,
+        "contextEstimated": False,
         "limit": 200000,
 
         "cacheRead": 0,
@@ -593,6 +594,7 @@ def test_sync_token_usage_falls_back_to_history_estimate() -> None:
     manager._sync_token_usage(sess)
 
     assert sess.token_usage["total"] == 12
+    assert sess.token_usage["contextEstimated"] is True
 
 
 def test_sync_token_usage_marks_cache_metadata_unavailable() -> None:
@@ -1365,18 +1367,14 @@ async def test_frontend_root_busts_webview_cache_for_each_app_load() -> None:
         await client.close()
 
 
-def test_desktop_bridge_cli_opens_browser_but_tauri_disables_it() -> None:
+def test_tauri_launches_its_own_bridge_without_a_browser() -> None:
     root = Path(__file__).resolve().parents[1]
-    bridge_source = (root / "zero_agent" / "frontends" / "desktop_bridge.py").read_text(encoding="utf-8")
     tauri_source = (
         root / "zero_agent" / "frontends" / "desktop" / "src-tauri" / "src" / "lib.rs"
     ).read_text(encoding="utf-8")
 
-    assert "webbrowser.open(browser_url)" in bridge_source
     assert "fn stop_owned_bridge()" in tauri_source
     assert "stop_owned_bridge();" in tauri_source
-    assert "#token=" in bridge_source
-    assert "ZA_DESKTOP_BRIDGE_NO_BROWSER" in bridge_source
     assert '.env("ZA_DESKTOP_BRIDGE_NO_BROWSER", "1")' in tauri_source
     assert "?za_ui=" in tauri_source
 
@@ -1724,6 +1722,72 @@ def test_agent_get_and_cancel_use_defensive_snapshot_and_real_abort() -> None:
     assert result["agents"][0]["reason"] == "user_cancelled"
     with pytest.raises(web.HTTPNotFound):
         manager.cancel_agent(sess.id, "agent-bbbbbbbbbbbb")
+
+
+def test_desktop_subagent_cancel_queues_request_for_owning_worker(tmp_path, monkeypatch) -> None:
+    from zero_agent.utils.subagent_registry import take_subagent_cancel
+
+    manager = desktop_bridge.AgentManager()
+    monkeypatch.setattr(manager, "sessions_dir", str(tmp_path))
+    sess = manager.create_session(cwd=manager.workspace_dir)
+    agent_id = "subagent-" + "a" * 32
+    sess.sub_agents = [{
+        "id": agent_id, "type": "subagent", "status": "running",
+        "pid": 4242, "detached": True, "cancel_supported": True,
+    }]
+
+    def disallow_pid_lookup(*_args):
+        pytest.fail("Desktop must not use a registry PID")
+
+    with monkeypatch.context() as signals:
+        signals.setattr(os, "kill", disallow_pid_lookup)
+        if hasattr(os, "killpg"):
+            signals.setattr(os, "killpg", disallow_pid_lookup)
+        result = manager.cancel_agent(sess.id, agent_id)
+
+    assert result["agents"][0]["status"] == "running"
+    assert result["agents"][0]["reason"] == "cancellation_requested"
+    assert take_subagent_cancel(manager._subagent_registry_path(sess), agent_id)
+
+
+def test_desktop_registries_have_separate_writable_parents(tmp_path, monkeypatch):
+    manager = desktop_bridge.AgentManager()
+    monkeypatch.setattr(manager, "sessions_dir", str(tmp_path))
+    first = manager.create_session(cwd=manager.workspace_dir)
+    second = manager.create_session(cwd=manager.workspace_dir)
+
+    first_registry = Path(manager._subagent_registry_path(first))
+    second_registry = Path(manager._subagent_registry_path(second))
+    assert first_registry.parent != second_registry.parent
+    assert first_registry.parent.parent == second_registry.parent.parent
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX lease probe in the owning process")
+def test_desktop_reconciles_dead_subagent_owner_without_a_terminal_event(tmp_path, monkeypatch):
+    from zero_agent.utils.subagent_registry import append_subagent_event, worker_owner_lease
+
+    manager = desktop_bridge.AgentManager()
+    monkeypatch.setattr(manager, "sessions_dir", str(tmp_path))
+    sess = manager.create_session(cwd=manager.workspace_dir)
+    registry = manager._subagent_registry_path(sess)
+    agent_id = "subagent-" + "a" * 32
+
+    lease = worker_owner_lease(registry, agent_id)
+    try:
+        assert append_subagent_event(registry, {
+            "id": agent_id, "type": "subagent", "status": "running",
+            "cancel_supported": True, "pid": 999999, "updated_at": 1,
+        })
+        manager._poll_subagent_registry(sess)
+        assert next(a for a in manager.get_agents(sess.id) if a["id"] == agent_id)["status"] == "running"
+    finally:
+        lease.close()
+
+    manager._poll_subagent_registry(sess)
+    record = next(a for a in manager.get_agents(sess.id) if a["id"] == agent_id)
+    assert record["status"] == "failed"
+    assert record["reason"] == "worker_owner_exited"
+    assert record["terminal"] is True
 
 
 def test_run_agent_turn_keeps_cumulative_partial_once() -> None:
@@ -2699,20 +2763,55 @@ async def test_config_rejects_a_bridge_cookie():
         await client.close()
 
 
-def test_launcher_generates_and_reuses_the_bridge_token(monkeypatch) -> None:
+@pytest.mark.parametrize("entry", ["standalone", "launcher"])
+def test_desktop_startup_bind_failure_never_initializes_recovery_or_opens_ui(entry, monkeypatch, capsys):
+    import sys
+
     from zero_agent.frontends import launcher
 
-    monkeypatch.delenv("ZA_DESKTOP_BRIDGE_TOKEN", raising=False)
-    token = launcher._ensure_bridge_token()
+    def occupied(*args, **kwargs):
+        raise OSError("in use")
 
-    assert token
-    assert os.environ["ZA_DESKTOP_BRIDGE_TOKEN"] == token
-    assert launcher._window_url("http://127.0.0.1:14168/", token).endswith(
-        f"#token={token}"
+    def fail(*args, **kwargs):
+        pytest.fail("startup work ran after a failed bind")
+
+    monkeypatch.setenv("BRIDGE_HOST", "127.0.0.1")
+    monkeypatch.setattr(launcher, "HOST", "127.0.0.1")
+    monkeypatch.setenv("BRIDGE_PORT", "20913")
+    monkeypatch.setattr(launcher, "PORT", 20913)
+    monkeypatch.setattr(desktop_bridge.socket, "create_server", occupied)
+    monkeypatch.setattr(desktop_bridge, "create_app", fail)
+    monkeypatch.setattr(desktop_bridge, "adopt_bridge_token", fail)
+    monkeypatch.setattr(desktop_bridge.webbrowser, "open", fail)
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(create_window=fail, start=fail))
+    if entry == "launcher":
+        with pytest.raises(SystemExit) as error:
+            launcher.main()
+        assert error.value.code == 1
+    else:
+        assert desktop_bridge.main() == 1
+    assert "port" in capsys.readouterr().err
+
+
+def test_launcher_uses_token_reported_by_its_own_bound_bridge(monkeypatch):
+    import sys
+
+    from zero_agent.frontends import launcher
+
+    windows = []
+    monkeypatch.setattr(launcher, "HOST", "127.0.0.1")
+    monkeypatch.setattr(launcher, "PORT", 20913)
+    monkeypatch.setattr(launcher.os, "kill", lambda *_: None)
+    monkeypatch.setattr(
+        desktop_bridge, "run_bridge",
+        lambda host, port, on_ready: on_ready("own bridge # token"),
     )
-
-    monkeypatch.setenv("ZA_DESKTOP_BRIDGE_TOKEN", "fixed")
-    assert launcher._ensure_bridge_token() == "fixed"
+    monkeypatch.setitem(
+        sys.modules, "webview",
+        SimpleNamespace(create_window=lambda **kwargs: windows.append(kwargs), start=lambda: None),
+    )
+    launcher.main()
+    assert windows[0]["url"] == "http://127.0.0.1:20913/#token=own%20bridge%20%23%20token"
 
 
 def test_restart_reports_queued_and_interrupted_turns():
@@ -2850,6 +2949,15 @@ async def test_memory_profile_endpoints_round_trip(monkeypatch, tmp_path):
         assert "## Preferences" in payload["profile"]
         assert isinstance(payload["revision"], str) and payload["revision"]
         assert payload["preferences"] == []
+        # The editor's revision must cover the exact text it receives,
+        # including original line endings.
+        with Path(payload["path"]).open("ab") as external:
+            external.write(b"\r\n- external\r\n")
+        external_read = await client.get(
+            "/memory/profile", headers={"Authorization": "Bearer secret"},
+        )
+        payload = await external_read.json()
+        assert payload["profile"].endswith("\r\n- external\r\n")
         revision = payload["revision"]
 
         saved = await client.post(
@@ -2871,6 +2979,43 @@ async def test_memory_profile_endpoints_round_trip(monkeypatch, tmp_path):
         assert "- 喜欢黑咖啡" in (await fetched.json())["profile"]
     finally:
         await client.close()
+
+
+def test_memory_profile_get_waits_for_publication_before_reading_content(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from zero_agent.memory import journal, preferences
+    from zero_agent.memory.manager import MemoryManager
+
+    memory = MemoryManager(str(tmp_path / "memory"))
+    memory.init_memory()
+    monkeypatch.setattr(desktop_bridge.manager, "_profile_memory_manager", lambda: memory)
+    profile_path = Path(memory.profile_path)
+    displaced = threading.Event()
+    reader_waiting = threading.Event()
+    mover = journal._move_exclusive
+    opener = preferences._open_private
+
+    def wait_to_publish(source, target, **kwargs):
+        if target == profile_path:
+            displaced.set()
+            assert reader_waiting.wait(timeout=5)
+        return mover(source, target, **kwargs)
+
+    def open_lock(path, flags):
+        if displaced.is_set():
+            reader_waiting.set()
+        return opener(path, flags)
+
+    monkeypatch.setattr(journal, "_move_exclusive", wait_to_publish)
+    monkeypatch.setattr(preferences, "_open_private", open_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saved = pool.submit(memory.save_user_profile, "published\r\n")
+        assert displaced.wait(timeout=5)
+        profile = pool.submit(desktop_bridge.manager.memory_profile)
+        result = profile.result(timeout=5)
+        assert result["profile"] == "published\r\n"
+        assert result["revision"] == saved.result(timeout=5)
 
 
 @pytest.mark.asyncio

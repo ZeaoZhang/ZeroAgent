@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 from zero_agent.extensions.builtin import mcp_client
@@ -119,6 +121,16 @@ class TestLoadConfig:
         servers = mcp_client.load_config(tmp_path)
         assert servers["auth"]["env"]["TOKEN"] == "secret-token"
 
+    def test_missing_stdio_variables_expand_to_empty_strings(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MCP_OPTIONAL_TEST", raising=False)
+        (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "local": {"command": "python3", "args": ["prefix${MCP_OPTIONAL_TEST}"],
+                      "env": {"OPTIONAL": "${MCP_OPTIONAL_TEST}"}},
+        }}), encoding="utf-8")
+        server = mcp_client.load_config(tmp_path)["local"]
+        assert server["env"]["OPTIONAL"] == ""
+        assert server["args"] == ["prefix"]
+
 
 class TestStdioClient:
     def test_list_and_call(self, tmp_path: Path) -> None:
@@ -128,6 +140,26 @@ class TestStdioClient:
             client.start()
             tools = client.list_tools()
             assert [tool["name"] for tool in tools] == ["echo"]
+            assert client.call_tool("echo", {"text": "hi"}) == "echo:hi"
+        finally:
+            client.close()
+
+    def test_launch_uses_the_executable_selected_for_the_child_path(self, tmp_path, monkeypatch):
+        server = _write_server(tmp_path)
+        command = "fixture-mcp-python"
+        config = {"command": command, "cwd": str(tmp_path), "env": {"PATH": "bin"}}
+
+        def lookup(candidate, *, path):
+            assert candidate == command and path == os.fspath(tmp_path / "bin")
+            return sys.executable
+
+        monkeypatch.setattr(mcp_client.shutil, "which", lookup)
+        assert mcp_client.stdio_executable(config) == sys.executable
+        client = mcp_client.StdioMcpClient(
+            command, [str(server)], cwd=config["cwd"], env=config["env"],
+        )
+        try:
+            client.start()
             assert client.call_tool("echo", {"text": "hi"}) == "echo:hi"
         finally:
             client.close()
@@ -165,7 +197,7 @@ class TestSetup:
         assert result == "ok"
 
     def test_missing_command_is_skipped(self, tmp_path: Path) -> None:
-        config = {"mcpServers": {"http_only": {"url": "https://example.com/mcp"}}}
+        config = {"mcpServers": {"missing_transport": {}}}
         (tmp_path / "mcp.json").write_text(json.dumps(config), encoding="utf-8")
         runtime = _runtime(tmp_path)
 

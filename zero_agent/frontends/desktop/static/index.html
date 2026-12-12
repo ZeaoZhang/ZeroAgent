@@ -60,6 +60,12 @@
             <span class="status-dot"></span>
             <span id="status-text">Starting…</span>
           </span>
+          <button id="workbench-btn" class="icon-btn" type="button" lang="zh-CN" title="任务中心" aria-label="任务中心" aria-haspopup="dialog" aria-controls="workbench">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m3 6 2 2 4-4M13 6h8M3 15l2 2 4-4m4 2h8"/>
+            </svg>
+            <span>任务中心</span>
+          </button>
           <button id="theme-toggle-btn" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="4"/>
@@ -155,6 +161,31 @@
         </svg>
       </button>
     </aside>
+
+    <dialog id="workbench" class="workbench" lang="zh-CN" aria-labelledby="workbench-title">
+      <div class="modal-header">
+        <h2 id="workbench-title">任务中心</h2>
+        <div class="modal-header-actions">
+          <button id="workbench-refresh" type="button" class="btn">刷新</button>
+          <button id="workbench-close" type="button" class="icon-btn ghost" aria-label="关闭任务中心" title="关闭 (Esc)">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="workbench-nav" role="group" aria-label="任务中心视图"></div>
+      <div id="workbench-status" role="status" aria-atomic="true"></div>
+      <section id="workbench-content" tabindex="0"></section>
+    </dialog>
+    <dialog id="workbench-confirm" class="workbench" lang="zh-CN" aria-labelledby="workbench-confirm-title" aria-describedby="workbench-warning">
+      <div class="modal-header"><h2 id="workbench-confirm-title"></h2></div>
+      <p id="workbench-warning"></p>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="workbench-cancel" autofocus>取消</button>
+        <button type="button" class="btn danger" id="workbench-accept"></button>
+      </div>
+    </dialog>
 
     <!-- Model Picker Modal -->
     <div id="model-picker-modal" class="modal hidden">
