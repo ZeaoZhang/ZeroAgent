@@ -553,3 +553,19 @@ def test_backup_restores_durable_child_events_directory(site):
     assert events.read_text() == '{"event":"started"}\n'
     with zipfile.ZipFile('children.zip') as archive:
         assert f'scheduler/{run_dir.relative_to(root).as_posix()}/ephemeral.jsonl' not in archive.namelist()
+
+def test_create_with_relative_snapshot_tempdir(site, monkeypatch):
+    from contextlib import contextmanager
+
+    tempdir = backup.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def relative_tempdir(*args, **kwargs):
+        with tempdir(*args, **kwargs) as directory:
+            yield os.path.relpath(directory)
+
+    monkeypatch.setattr(backup.tempfile, 'TemporaryDirectory', relative_tempdir)
+    with closing(sqlite3.connect(site / 'notes/preferences.db')) as db:
+        db.execute('CREATE TABLE preferences(value TEXT)')
+    assert backup.main(['create', 'relative.zip']) == 0
+    assert (site / 'relative.zip').is_file()

@@ -234,7 +234,7 @@ def _create(archive: Path, config_path: Path, current: dict | None, config: Agen
                     snapshot = Path(tmp) / 'snapshot'
                     _snapshot(src, snapshot)
                     if src.name == _PREFERENCES:
-                        with closing(sqlite3.connect(snapshot.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+                        with closing(sqlite3.connect(snapshot.absolute().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
                             _require_settled_memory(db)
                     src = snapshot
                 elif name.startswith(_DECISIONS):
